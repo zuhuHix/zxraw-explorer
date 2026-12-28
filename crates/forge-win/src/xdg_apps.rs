@@ -119,23 +119,8 @@ impl XdgDirs {
         if !is_desktop_id(id) {
             return None;
         }
-        let mut names = vec![PathBuf::from(id)];
-        for (i, _) in id.match_indices('-') {
-            names.push(PathBuf::from(&id[..i]).join(&id[i + 1..]));
-        }
-        if id.contains('-') {
-            let all_slashes = PathBuf::from(id.replace('-', "/"));
-            if !names.contains(&all_slashes) {
-                names.push(all_slashes);
-            }
-        }
         for dir in self.application_dirs() {
-            let found = names
-                .iter()
-                .map(|name| dir.join(name))
-                .find(|p| p.is_file())
-                .or_else(|| find_nested_desktop_file(&dir, id, 0));
-            if let Some(path) = found {
+            if let Some(path) = find_nested_desktop_file(&dir, id, 0) {
                 let hidden = fs::read_to_string(&path).is_ok_and(|text| {
                     entry_value(&text, "Hidden").is_some_and(|v| v.trim() == "true")
                 });
@@ -148,9 +133,11 @@ impl XdgDirs {
 }
 
 /// Bounded recursive lookup for nested or hyphenated subdirectory desktop IDs
-/// (e.g. `org/my-app/foo.desktop` matching `org-my-app-foo.desktop`).
+/// (e.g. `org/my-app/foo.desktop` matching `org-my-app-foo.desktop`). Checks direct files
+/// before subdirectories, never follows directory symlinks, and rejects `.` / `..` /
+/// dot-prefixed segments.
 fn find_nested_desktop_file(dir: &Path, remaining_id: &str, depth: usize) -> Option<PathBuf> {
-    if depth > 4 {
+    if depth > 4 || remaining_id.is_empty() || remaining_id.starts_with('.') {
         return None;
     }
     let direct = dir.join(remaining_id);
@@ -160,7 +147,13 @@ fn find_nested_desktop_file(dir: &Path, remaining_id: &str, depth: usize) -> Opt
     for (i, _) in remaining_id.match_indices('-') {
         let sub = &remaining_id[..i];
         let rest = &remaining_id[i + 1..];
-        if sub.is_empty() || rest.is_empty() {
+        if sub.is_empty()
+            || rest.is_empty()
+            || sub == "."
+            || sub == ".."
+            || sub.starts_with('.')
+            || rest.starts_with('.')
+        {
             continue;
         }
         let sub_dir = dir.join(sub);
@@ -934,7 +927,9 @@ pub fn launch_desktop_app(app: &DesktopApp, target: &Path) -> Result<()> {
                     let mut chunk = [0u8; 1024];
                     loop {
                         match stderr.read(&mut chunk) {
-                            Ok(0) | Err(_) => break,
+                            Ok(0) => break,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
                             Ok(n) => {
                                 if kept.len() < 4096 {
                                     let room = 4096 - kept.len();
@@ -2182,6 +2177,10 @@ mod tests {
             d.find_desktop_file("org-my-suite-viewer.desktop"),
             Some(apps_dir.join("org/my-suite/viewer.desktop"))
         );
+        // Dot / traversal segments in desktop IDs are never resolved.
+        assert_eq!(d.find_desktop_file("org-..-gimp.desktop"), None);
+        assert_eq!(d.find_desktop_file("org-.-gimp.desktop"), None);
+        assert_eq!(d.find_desktop_file("org-.hidden.desktop"), None);
     }
 
     #[test]

@@ -883,34 +883,43 @@ pub(crate) mod linux {
     }
 
     /// Extracts the first command token from a command string (such as `$TERMINAL` or a decoded
-    /// `gsettings` exec value), respecting single or double quotes around a path containing
-    /// spaces without stripping characters from an unquoted token.
+    /// `gsettings` exec value), parsing adjacent quoted and unquoted segments of the first
+    /// shell word without stripping characters from unquoted tokens.
     pub(crate) fn first_command_token(cmd: &str) -> Option<String> {
         let s = cmd.trim_start();
         if s.is_empty() {
             return None;
         }
-        let token = if let Some(rest) = s.strip_prefix('"') {
-            let mut out = String::new();
-            let mut chars = rest.chars();
-            while let Some(c) = chars.next() {
-                if c == '"' {
-                    break;
-                } else if c == '\\' {
-                    if let Some(next) = chars.next() {
-                        out.push(next);
-                    }
-                } else {
-                    out.push(c);
-                }
+        let mut out = String::new();
+        let mut chars = s.chars();
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Quote {
+            None,
+            Single,
+            Double,
+        }
+        let mut quote = Quote::None;
+        while let Some(c) = chars.next() {
+            match (quote, c) {
+                (Quote::None, c) if c.is_whitespace() => break,
+                (Quote::None, '\'') => quote = Quote::Single,
+                (Quote::None, '"') => quote = Quote::Double,
+                (Quote::None, '\\') => match chars.next() {
+                    Some(next) => out.push(next),
+                    None => out.push('\\'),
+                },
+                (Quote::None, other) => out.push(other),
+                (Quote::Single, '\'') => quote = Quote::None,
+                (Quote::Single, other) => out.push(other),
+                (Quote::Double, '"') => quote = Quote::None,
+                (Quote::Double, '\\') => match chars.next() {
+                    Some(next) => out.push(next),
+                    None => out.push('\\'),
+                },
+                (Quote::Double, other) => out.push(other),
             }
-            out
-        } else if let Some(rest) = s.strip_prefix('\'') {
-            rest.split_once('\'').map_or(rest, |(head, _)| head).to_string()
-        } else {
-            s.split_whitespace().next().unwrap_or("").to_string()
-        };
-        (!token.is_empty() && !token.chars().any(char::is_control)).then_some(token)
+        }
+        (!out.is_empty() && !out.chars().any(char::is_control)).then_some(out)
     }
 
     /// Parses a `gsettings get ...` output line into its executable token.
@@ -1407,8 +1416,12 @@ pub(crate) mod linux {
                 Some("/opt/My Term/term".into())
             );
             assert_eq!(
-                parse_gsettings_exec("'\\'/opt/O\\'Term/term\\' --flag'\n"),
-                Some("/opt/O".into())
+                parse_gsettings_exec("'\\'/opt/O\\'\"\\'\"\\'Term/term\\' --flag'\n"),
+                Some("/opt/O'Term/term".into())
+            );
+            assert_eq!(
+                first_command_token("\"/opt/O'Term/term\" --flag"),
+                Some("/opt/O'Term/term".into())
             );
             assert_eq!(
                 decode_gvariant_string("\"foo \\\"bar\\\" \\\\baz\"\n"),

@@ -1756,7 +1756,10 @@ fn rename_noreplace_strict(from: &Path, to: &Path, is_dir: bool) -> io::Result<(
                 if unsafe { libc::linkat(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), 0) }
                     == 0
                 {
-                    fs::remove_file(from)?;
+                    if let Err(err) = fs::remove_file(from) {
+                        let _ = fs::remove_file(to);
+                        return Err(err);
+                    }
                     return Ok(());
                 }
                 let le = io::Error::last_os_error();
