@@ -441,9 +441,15 @@ impl<'a> Indexer<'a> {
                             )?;
                             Ok(())
                         })?;
-                        if let Some((expected_dv, buf, offsets, ids)) = name_idx_data {
-                            self.db
-                                .refresh_name_index_after_bulk(expected_dv, buf, offsets, ids)?;
+                        if let Some((expected_dv, expected_fgen, buf, offsets, ids)) = name_idx_data
+                        {
+                            self.db.refresh_name_index_after_bulk(
+                                expected_dv,
+                                expected_fgen,
+                                buf,
+                                offsets,
+                                ids,
+                            )?;
                         }
                     }
                     return Ok(report);
@@ -811,7 +817,7 @@ impl<'a> Indexer<'a> {
         mut initial_rows: Vec<PreparedFile>,
         report: &mut RootReport,
         last_error: &mut Option<String>,
-    ) -> Result<Option<(usize, Option<(i64, Vec<u8>, Vec<u32>, Vec<i64>)>)>> {
+    ) -> Result<Option<(usize, Option<(i64, u64, Vec<u8>, Vec<u32>, Vec<i64>)>)>> {
         if self.cancel.is_cancelled() {
             let count = initial_rows.len() as u64;
             let pending_s = pending_json(std::slice::from_ref(&root_path.to_path_buf()));
@@ -895,7 +901,8 @@ impl<'a> Indexer<'a> {
         let mut name_offsets = Vec::with_capacity(total + 1);
         let mut name_ids = Vec::with_capacity(total);
 
-        let (used_fresh_insert, expected_dv) = self.db.with_files_tx_and_data_version(
+        let (used_fresh_insert, expected_dv, expected_fgen) =
+            self.db.with_files_tx_and_data_version(
             |tx| {
                 // Re-verify inside the write transaction that another connection did not insert
                 // into `files` since our pre-check; fall back to upsert if non-empty.
@@ -926,7 +933,7 @@ impl<'a> Indexer<'a> {
         report.items += total as u64;
         report.marked_missing = 0;
         let idx_data = if used_fresh_insert && name_ids.len() == total {
-            Some((expected_dv, name_buf, name_offsets, name_ids))
+            Some((expected_dv, expected_fgen, name_buf, name_offsets, name_ids))
         } else {
             None
         };
@@ -1640,43 +1647,54 @@ impl<'a> BulkIndexGuard<'a> {
             let prev: i64 = c.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))?;
             let prev_cache: i64 = c.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
             // Apply temporary PRAGMAs BEFORE dropping any index so an error here leaves the
-            // schema untouched.
+            // schema untouched. If anything below fails, restore both PRAGMAs before returning.
             c.execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA cache_size = -128000;")?;
-            let mut ddls: Vec<(String, String, String)> = Vec::new();
-            {
-                let mut st = c.prepare(
-                    "SELECT type, name, sql FROM sqlite_master
-                     WHERE tbl_name = 'files' AND type IN ('index', 'trigger') AND sql IS NOT NULL",
-                )?;
-                let mut rows = st.query([])?;
-                while let Some(r) = rows.next()? {
-                    ddls.push((r.get(0)?, r.get(1)?, r.get(2)?));
+            let drop_res: Result<Vec<String>> = (|| {
+                let mut ddls: Vec<(String, String, String)> = Vec::new();
+                {
+                    let mut st = c.prepare(
+                        "SELECT type, name, sql FROM sqlite_master
+                         WHERE tbl_name = 'files' AND type IN ('index', 'trigger') AND sql IS NOT NULL",
+                    )?;
+                    let mut rows = st.query([])?;
+                    while let Some(r) = rows.next()? {
+                        ddls.push((r.get(0)?, r.get(1)?, r.get(2)?));
+                    }
+                }
+                let mut saved = Vec::with_capacity(ddls.len());
+                for (kind, _, sql) in &ddls {
+                    if kind == "index" && sql.to_ascii_uppercase().contains("UNIQUE") {
+                        continue;
+                    }
+                    saved.push(sql.clone());
+                }
+                let ddl_json = serde_json::to_string(&saved)?;
+                let tx = c.transaction()?;
+                if !saved.is_empty() {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES (?1, ?2, ?3)",
+                        params![crate::schema::DEFERRED_FILES_DDL_KEY, ddl_json, now_ms()],
+                    )?;
+                }
+                for (kind, name, sql) in ddls {
+                    if kind == "index" && sql.to_ascii_uppercase().contains("UNIQUE") {
+                        continue;
+                    }
+                    let drop_kw = if kind == "index" { "INDEX" } else { "TRIGGER" };
+                    tx.execute_batch(&format!("DROP {drop_kw} IF EXISTS \"{name}\";"))?;
+                }
+                tx.commit()?;
+                Ok(saved)
+            })();
+            match drop_res {
+                Ok(saved) => Ok((saved, prev, prev_cache)),
+                Err(err) => {
+                    let _ = c.execute_batch(&format!(
+                        "PRAGMA wal_autocheckpoint = {prev}; PRAGMA cache_size = {prev_cache};"
+                    ));
+                    Err(err)
                 }
             }
-            let mut saved = Vec::with_capacity(ddls.len());
-            for (kind, _, sql) in &ddls {
-                if kind == "index" && sql.to_ascii_uppercase().contains("UNIQUE") {
-                    continue;
-                }
-                saved.push(sql.clone());
-            }
-            let ddl_json = serde_json::to_string(&saved)?;
-            let tx = c.transaction()?;
-            if !saved.is_empty() {
-                tx.execute(
-                    "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES (?1, ?2, ?3)",
-                    params![crate::schema::DEFERRED_FILES_DDL_KEY, ddl_json, now_ms()],
-                )?;
-            }
-            for (kind, name, sql) in ddls {
-                if kind == "index" && sql.to_ascii_uppercase().contains("UNIQUE") {
-                    continue;
-                }
-                let drop_kw = if kind == "index" { "INDEX" } else { "TRIGGER" };
-                tx.execute_batch(&format!("DROP {drop_kw} IF EXISTS \"{name}\";"))?;
-            }
-            tx.commit()?;
-            Ok((saved, prev, prev_cache))
         })?;
         Ok(Self {
             db,
@@ -1693,19 +1711,25 @@ impl<'a> BulkIndexGuard<'a> {
         }
         self.restored = true;
         self.db.with_conn(|c| {
-            let tx = c.transaction()?;
-            for sql in &self.saved_ddl {
-                tx.execute_batch(&crate::schema::idempotent_ddl(sql))?;
-            }
-            tx.execute(
-                "DELETE FROM settings WHERE key = ?1",
-                [crate::schema::DEFERRED_FILES_DDL_KEY],
-            )?;
-            tx.commit()?;
-            c.execute_batch(&format!(
-                "PRAGMA wal_autocheckpoint = {}; PRAGMA cache_size = {}; PRAGMA optimize;",
+            let res: Result<()> = (|| {
+                let tx = c.transaction()?;
+                for sql in &self.saved_ddl {
+                    tx.execute_batch(&crate::schema::idempotent_ddl(sql))?;
+                }
+                tx.execute(
+                    "DELETE FROM settings WHERE key = ?1",
+                    [crate::schema::DEFERRED_FILES_DDL_KEY],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })();
+            let pragma_res = c.execute_batch(&format!(
+                "PRAGMA wal_autocheckpoint = {}; PRAGMA cache_size = {};",
                 self.prev_autocheckpoint, self.prev_cache_size
-            ))?;
+            ));
+            res?;
+            pragma_res?;
+            c.execute_batch("PRAGMA optimize;")?;
             Ok(())
         })
     }
