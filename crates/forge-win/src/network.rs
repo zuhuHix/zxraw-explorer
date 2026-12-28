@@ -64,7 +64,13 @@ impl RemoteUri {
             out.push_str(&percent_encode_component(user));
             out.push('@');
         }
-        out.push_str(&self.host);
+        if self.scheme == RemoteScheme::Mtp
+            || (self.host.starts_with('[') && self.host.ends_with(']'))
+        {
+            out.push_str(&self.host);
+        } else {
+            out.push_str(&percent_encode_component(&self.host));
+        }
         if let Some(port) = self.port {
             out.push(':');
             out.push_str(&port.to_string());
@@ -192,12 +198,14 @@ fn percent_decode_str(s: &str) -> std::result::Result<String, String> {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && let Some(v) = std::str::from_utf8(&b[i + 1..i + 3])
-                .ok()
+        if b[i] == b'%' {
+            let Some(v) = b
+                .get(i + 1..i + 3)
+                .and_then(|hex| std::str::from_utf8(hex).ok())
                 .and_then(|h| u8::from_str_radix(h, 16).ok())
-        {
+            else {
+                return Err(format!("invalid percent-escape in \"{s}\""));
+            };
             out.push(v);
             i += 3;
         } else {
@@ -308,8 +316,18 @@ pub fn parse_remote_uri(input: &str) -> std::result::Result<RemoteUri, String> {
         let Some((ipv6, tail)) = after_open.split_once(']') else {
             return Err("Unclosed '[' in IPv6 address.".into());
         };
-        if ipv6.is_empty() {
-            return Err("Empty IPv6 address.".into());
+        if ipv6.is_empty()
+            || ipv6
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\'))
+        {
+            return Err(format!("Invalid IPv6 address \"[{ipv6}]\"."));
+        }
+        // Only allow `%25` (RFC 6874 zone separator) when `%` appears in bracketed IPv6.
+        if let Some((_, after_pct)) = ipv6.split_once('%') {
+            if !after_pct.starts_with("25") || after_pct.len() <= 2 || after_pct[2..].contains('%') {
+                return Err(format!("Invalid zone escape in IPv6 address \"[{ipv6}]\"."));
+            }
         }
         let port = if tail.is_empty() {
             None
@@ -331,20 +349,32 @@ pub fn parse_remote_uri(input: &str) -> std::result::Result<RemoteUri, String> {
             return Err(format!("Invalid MTP host \"{host_port}\"."));
         }
         (decoded_host, None)
-    } else if let Some((h, p)) = host_port.rsplit_once(':') {
-        if h.contains(':') {
-            return Err(format!(
-                "Invalid host \"{host_port}\" (wrap IPv6 addresses in brackets)."
-            ));
-        }
-        let parsed: u16 = p
-            .parse()
-            .ok()
-            .filter(|&v| v > 0)
-            .ok_or_else(|| format!("Invalid port \"{p}\"."))?;
-        (h.to_string(), Some(parsed))
     } else {
-        (host_port.to_string(), None)
+        let (raw_host, port) = if let Some((h, p)) = host_port.rsplit_once(':') {
+            if h.contains(':') {
+                return Err(format!(
+                    "Invalid host \"{host_port}\" (wrap IPv6 addresses in brackets)."
+                ));
+            }
+            let parsed: u16 = p
+                .parse()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| format!("Invalid port \"{p}\"."))?;
+            (h, Some(parsed))
+        } else {
+            (host_port, None)
+        };
+        let decoded_host = percent_decode_str(raw_host)?;
+        if decoded_host.is_empty()
+            || decoded_host.starts_with('-')
+            || decoded_host.chars().any(|c| {
+                c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '?' | '#')
+            })
+        {
+            return Err(format!("Invalid host \"{raw_host}\"."));
+        }
+        (decoded_host, port)
     };
 
     if host.is_empty() || host.starts_with('-') || host.contains('\\') {
@@ -739,8 +769,8 @@ pub(crate) mod linux {
             output.to_string()
         };
         redacted
-            .lines()
-            .filter(|line| classify_pty_prompt(line).is_none())
+            .split(['\n', '\r'])
+            .filter(|line| !line.trim().is_empty() && classify_pty_prompt(line).is_none())
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -916,7 +946,7 @@ pub(crate) mod linux {
                                     sent_pass += 1;
                                     zeroize_string(&mut pending);
                                 }
-                                PtyPrompt::Domain if !sent_domain => {
+                                PtyPrompt::Domain if !sent_domain && sent_pass == 0 => {
                                     let _ = writeln!(
                                         master_file,
                                         "{}",
@@ -926,17 +956,37 @@ pub(crate) mod linux {
                                     sent_domain = true;
                                     zeroize_string(&mut pending);
                                 }
-                                PtyPrompt::User if !sent_user => {
+                                PtyPrompt::User if !sent_user && sent_pass == 0 => {
                                     let _ = writeln!(master_file, "{}", creds.username);
                                     let _ = master_file.flush();
                                     sent_user = true;
                                     zeroize_string(&mut pending);
                                 }
-                                _ => {}
+                                PtyPrompt::User | PtyPrompt::Domain => {
+                                    // Repeated credential prompt (e.g. after a rejected login);
+                                    // fail fast instead of waiting 60 s for MOUNT_TIMEOUT.
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    early_err = Some(WinError::Api {
+                                        op: "gio mount",
+                                        code: 0,
+                                        message: "The user name or password was not accepted."
+                                            .into(),
+                                    });
+                                    break None;
+                                }
                             }
                         }
-                    } else {
+                    } else if n == 0 {
                         pty_open = false;
+                    } else {
+                        let kind = std::io::Error::last_os_error().kind();
+                        if !matches!(
+                            kind,
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) {
+                            pty_open = false;
+                        }
                     }
                 } else if ready > 0
                     && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
@@ -947,7 +997,36 @@ pub(crate) mod linux {
                 std::thread::sleep(Duration::from_millis(25));
             }
             match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
+                Ok(Some(status)) => {
+                    // Drain any remaining readable bytes left in the PTY buffer after exit.
+                    if pty_open {
+                        for _ in 0..16 {
+                            let mut pfd = libc::pollfd {
+                                fd: master_file.as_raw_fd(),
+                                events: libc::POLLIN,
+                                revents: 0,
+                            };
+                            // SAFETY: valid pollfd pointer for 1 entry.
+                            let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+                            if ready <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+                                break;
+                            }
+                            let n = unsafe {
+                                libc::read(
+                                    master_file.as_raw_fd(),
+                                    buf.as_mut_ptr().cast(),
+                                    buf.len(),
+                                )
+                            };
+                            if n > 0 {
+                                output.push_str(&String::from_utf8_lossy(&buf[..n as usize]));
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    break Some(status);
+                }
                 Ok(None) if started.elapsed() < MOUNT_TIMEOUT => continue,
                 Ok(None) => {
                     let _ = child.kill();
@@ -1367,12 +1446,14 @@ pub(crate) mod linux {
                 Some(PtyPrompt::UnsupportedInteractive)
             );
 
-            // Scrubbing strips the secret and prompt lines while keeping password-error lines.
+            // Scrubbing strips the secret and prompt lines (including \r-separated ones) while
+            // keeping password-error lines.
             let scrubbed = scrub_pty_output(
-                "User [alice]: \nPassword: \nError: bad password s3cr3t!",
+                "User [alice]: \rPassword: \r\nError: bad password s3cr3t!",
                 "s3cr3t!",
             );
             assert!(!scrubbed.contains("s3cr3t!"));
+            assert!(!scrubbed.contains("User [alice]"));
             assert!(scrubbed.contains("bad password"));
 
             // Credentials with newlines/controls are rejected.
@@ -1438,6 +1519,9 @@ mod tests {
         assert_eq!(ipv6.host, "[fe80::1]");
         assert_eq!(ipv6.port, Some(22));
 
+        let ipv6_zone = parse_remote_uri("sftp://user@[fe80::1%25eth0]:22/data").unwrap();
+        assert_eq!(ipv6_zone.host, "[fe80::1%25eth0]");
+
         for bad in [
             "",
             "   ",
@@ -1451,6 +1535,9 @@ mod tests {
             "sftp://host:99999/path",
             "sftp://fe80::1/path",
             "sftp://host:1:2/path",
+            "sftp://bad%20host/path",
+            "sftp://bad%ZZhost/path",
+            "sftp://[fe80::1%eth0]/path",
             "sftp://host/a/../b",
             "sftp://host/%2e%2e/etc",
             "smb://nas/share/a\nb",

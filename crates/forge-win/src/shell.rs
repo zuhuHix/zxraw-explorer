@@ -851,25 +851,72 @@ pub(crate) mod linux {
         "xterm",
     ];
 
-    /// Parses a `gsettings get ...` quoted string like `'kitty'` or `"'/opt/My Term/term' --flag"`,
-    /// respecting single or double quotes around paths containing spaces.
-    pub(crate) fn parse_gsettings_exec(stdout: &str) -> Option<String> {
-        let mut s = stdout.trim();
-        // Strip outer gsettings GVariant string quotes (`'...'`).
-        if let Some(inner) = s.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
-            s = inner.trim();
+    /// Decodes a GVariant text string from `gsettings get ...` (`'...'` with `\'`/`\\` escapes,
+    /// or `"..."` with `\"`/`\\` escapes).
+    pub(crate) fn decode_gvariant_string(stdout: &str) -> Option<String> {
+        let s = stdout.trim();
+        let quote = s.chars().next()?;
+        if quote != '\'' && quote != '"' {
+            return (!s.is_empty()).then(|| s.to_string());
         }
+        let inner = s.strip_prefix(quote)?.strip_suffix(quote)?;
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some(esc) if esc == quote || esc == '\\' => out.push(esc),
+                    Some('t') => out.push('\t'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// Extracts the first command token from a command string (such as `$TERMINAL` or a decoded
+    /// `gsettings` exec value), respecting single or double quotes around a path containing
+    /// spaces without stripping characters from an unquoted token.
+    pub(crate) fn first_command_token(cmd: &str) -> Option<String> {
+        let s = cmd.trim_start();
         if s.is_empty() {
             return None;
         }
         let token = if let Some(rest) = s.strip_prefix('"') {
-            rest.split_once('"').map_or(rest, |(head, _)| head)
+            let mut out = String::new();
+            let mut chars = rest.chars();
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    break;
+                } else if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
         } else if let Some(rest) = s.strip_prefix('\'') {
-            rest.split_once('\'').map_or(rest, |(head, _)| head)
+            rest.split_once('\'').map_or(rest, |(head, _)| head).to_string()
         } else {
-            s.split_whitespace().next().unwrap_or("")
+            s.split_whitespace().next().unwrap_or("").to_string()
         };
-        (!token.is_empty() && !token.chars().any(char::is_control)).then(|| token.to_string())
+        (!token.is_empty() && !token.chars().any(char::is_control)).then_some(token)
+    }
+
+    /// Parses a `gsettings get ...` output line into its executable token.
+    #[cfg(test)]
+    pub(crate) fn parse_gsettings_exec(stdout: &str) -> Option<String> {
+        decode_gvariant_string(stdout).and_then(|s| first_command_token(&s))
     }
 
     /// Reads the desktop's configured default terminal (Cinnamon, GNOME, MATE) via `gsettings`
@@ -885,7 +932,8 @@ pub(crate) mod linux {
                 "gsettings",
                 &["get", schema, "exec"],
                 Duration::from_millis(600),
-            ) && let Some(exec) = parse_gsettings_exec(&stdout)
+            ) && let Some(decoded) = decode_gvariant_string(&stdout)
+                && let Some(exec) = first_command_token(&decoded)
             {
                 return Some(exec);
             }
@@ -917,7 +965,7 @@ pub(crate) mod linux {
         path_dirs: &[PathBuf],
     ) -> Option<PathBuf> {
         for cand in [env_terminal, desktop_default].into_iter().flatten() {
-            if let Some(word) = parse_gsettings_exec(cand)
+            if let Some(word) = first_command_token(cand)
                 && let Some(found) = resolve_program_in(&word, path_dirs)
             {
                 return Some(found);
@@ -1357,6 +1405,18 @@ pub(crate) mod linux {
             assert_eq!(
                 parse_gsettings_exec("'\"/opt/My Term/term\" --flag'\n"),
                 Some("/opt/My Term/term".into())
+            );
+            assert_eq!(
+                parse_gsettings_exec("'\\'/opt/O\\'Term/term\\' --flag'\n"),
+                Some("/opt/O".into())
+            );
+            assert_eq!(
+                decode_gvariant_string("\"foo \\\"bar\\\" \\\\baz\"\n"),
+                Some("foo \"bar\" \\baz".into())
+            );
+            assert_eq!(
+                first_command_token("alacritty --option font.size=12"),
+                Some("alacritty".into())
             );
             assert_eq!(parse_gsettings_exec("''\n"), None);
 
