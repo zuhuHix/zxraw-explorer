@@ -589,6 +589,29 @@ pub fn button(
     selected: bool,
     enabled: bool,
 ) -> egui::Response {
+    button_impl(ui, icon, label, selected, enabled, selected.then_some(true))
+}
+
+/// Crisp toolbar vector toggle button (`28 × 28`, 8px radius) that always reports
+/// AccessKit `Toggled::True` / `Toggled::False` state.
+pub fn toggle_button(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    pressed: bool,
+    enabled: bool,
+) -> egui::Response {
+    button_impl(ui, icon, label, pressed, enabled, Some(pressed))
+}
+
+fn button_impl(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+    toggled: Option<bool>,
+) -> egui::Response {
     let p = theme::palette(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(
         vec2(28.0, 28.0),
@@ -598,8 +621,12 @@ pub fn button(
     resp.ctx.accesskit_node_builder(resp.id, |node| {
         node.set_role(egui::accesskit::Role::Button);
         node.set_label(label);
-        if selected {
-            node.set_toggled(egui::accesskit::Toggled::True);
+        if let Some(pressed) = toggled {
+            node.set_toggled(if pressed {
+                egui::accesskit::Toggled::True
+            } else {
+                egui::accesskit::Toggled::False
+            });
         }
     });
     let bg = if !enabled {
@@ -673,7 +700,11 @@ pub fn segmented<const N: usize>(ui: &mut Ui, items: [(Icon, &str, bool); N]) ->
                     resp.ctx.accesskit_node_builder(resp.id, |node| {
                         node.set_role(egui::accesskit::Role::Button);
                         node.set_label(tip);
-                        node.set_selected(selected);
+                        node.set_toggled(if selected {
+                            egui::accesskit::Toggled::True
+                        } else {
+                            egui::accesskit::Toggled::False
+                        });
                     });
                     if selected {
                         ui.painter()
