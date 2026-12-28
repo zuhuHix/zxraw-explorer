@@ -979,7 +979,7 @@ impl ZxrawApp {
                         .selected(true)
                         .fill(p.content)
                         .stroke(egui::Stroke::new(1.0, p.card_border));
-                    let r = ui.add(button.corner_radius(8).min_size(egui::vec2(0.0, 28.0)));
+                    let r = ui.add(button.corner_radius(8).min_size(egui::vec2(0.0, 26.0)));
                     theme::paint_indicator(ui, r.rect, false);
                     r
                 } else {
@@ -989,7 +989,7 @@ impl ZxrawApp {
                             .selected(false)
                             .frame_when_inactive(false)
                             .corner_radius(8)
-                            .min_size(egui::vec2(0.0, 28.0)),
+                            .min_size(egui::vec2(0.0, 26.0)),
                     )
                 };
                 if r.clicked() {
@@ -1669,7 +1669,7 @@ impl eframe::App for ZxrawApp {
         // The tab strip, toolbar, sidebar and status bar are one continuous chrome surface;
         // the listing and the preview float on it as raised cards.
         egui::Panel::top("tabs")
-            .frame(theme::chrome_frame(&ctx, egui::Margin { left: 8, right: 8, top: 8, bottom: 4 }))
+            .frame(theme::chrome_frame(&ctx, egui::Margin { left: 8, right: 8, top: 6, bottom: 2 }))
             .show_separator_line(false)
             .show(ui, |ui| self.tab_bar(ui));
         egui::Panel::top("toolbar")
@@ -1677,7 +1677,7 @@ impl eframe::App for ZxrawApp {
             .show_separator_line(false)
             .show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("status")
-            .frame(theme::chrome_frame(&ctx, egui::Margin { left: 12, right: 12, top: 0, bottom: 8 }))
+            .frame(theme::chrome_frame(&ctx, egui::Margin { left: 12, right: 12, top: 0, bottom: 4 }))
             .show_separator_line(false)
             .show(ui, |ui| self.status_bar(ui));
         if self.show_sidebar {
