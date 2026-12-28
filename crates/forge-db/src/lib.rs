@@ -420,24 +420,28 @@ impl Db {
         })
     }
 
-    /// Like [`Db::with_files_tx`], also returning `(PRAGMA data_version, files_gen)` captured
-    /// under the same `self.conn` lock right after `tx.commit()` succeeds.
-    pub(crate) fn with_files_tx_and_data_version<T>(
+    /// Like [`Db::with_files_tx`], acquiring an `IMMEDIATE` write transaction so no external
+    /// connection can commit between reading `(pre_data_version, pre_files_gen)` and
+    /// `tx.commit()`, and returning `(out, post_data_version, post_files_gen)` captured under
+    /// the same `self.conn` lock right after commit.
+    pub(crate) fn with_files_tx_versioned<T>(
         &self,
-        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
+        f: impl FnOnce(&rusqlite::Transaction<'_>, i64, u64) -> Result<T>,
         should_bump: impl FnOnce(&T) -> bool,
     ) -> Result<(T, i64, u64)> {
         self.with_conn(|c| {
-            let tx = c.transaction()?;
-            let out = f(&tx)?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let pre_dv: i64 = tx.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+            let pre_fgen = self.files_gen.load(Ordering::Acquire);
+            let out = f(&tx, pre_dv, pre_fgen)?;
             tx.commit()?;
-            let fgen = if should_bump(&out) {
+            let post_fgen = if should_bump(&out) {
                 self.files_gen.fetch_add(1, Ordering::AcqRel) + 1
             } else {
                 self.files_gen.load(Ordering::Acquire)
             };
-            let dv: i64 = c.query_row("PRAGMA data_version", [], |r| r.get(0))?;
-            Ok((out, dv, fgen))
+            let post_dv: i64 = c.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+            Ok((out, post_dv, post_fgen))
         })
     }
 
