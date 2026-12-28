@@ -2271,11 +2271,13 @@ pub fn preview_panel(app: &mut ZxrawApp, ui: &mut Ui) {
         return;
     }
     if preview::is_media(&e) {
-        // Large preview from the thumbnail pipeline (largest bucket).
+        // Large preview from the thumbnail pipeline (largest bucket), height-capped so the
+        // metadata and Related files scroll area below keeps comfortable vertical room.
         let w = ui.available_width().min(512.0);
+        let max_h = (ui.available_height() * 0.30).clamp(160.0, 280.0);
         if let Some(tex) = app.ops.thumbs.thumb(ui, &e, w as u32) {
             let sz = tex.size_vec2();
-            let scale = (w / sz.x).min(w / sz.y);
+            let scale = (w / sz.x).min(max_h / sz.y);
             ui.vertical_centered(|ui| ui.image((tex.id(), sz * scale)));
         } else {
             ui.add_space(8.0);

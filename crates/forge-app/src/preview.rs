@@ -74,65 +74,70 @@ fn read_text_head(p: &Path, max: usize) -> Result<String, String> {
 
 pub fn info_grid(ui: &mut Ui, e: &FileEntry) {
     let p = theme::palette(ui.ctx());
-    egui::Grid::new("info")
-        .num_columns(2)
-        .spacing([12.0, 6.0])
-        .striped(true)
-        .show(ui, |ui| {
-            let row = |ui: &mut Ui, k: &str, v: String, mono: bool| {
-                ui.label(RichText::new(k).small().color(p.text_muted));
-                let rt = if mono {
-                    RichText::new(v).small().monospace().color(p.text)
-                } else {
-                    RichText::new(v).small().color(p.text)
+    ui.scope(|ui| {
+        // Compact read-only metadata rows keep the preview scroll area tight so Related files
+        // remain visible without extra vertical bloat.
+        ui.spacing_mut().interact_size.y = 16.0;
+        egui::Grid::new("info")
+            .num_columns(2)
+            .spacing([12.0, 4.0])
+            .striped(true)
+            .show(ui, |ui| {
+                let row = |ui: &mut Ui, k: &str, v: String, mono: bool| {
+                    ui.label(RichText::new(k).small().color(p.text_muted));
+                    let rt = if mono {
+                        RichText::new(v).small().monospace().color(p.text)
+                    } else {
+                        RichText::new(v).small().color(p.text)
+                    };
+                    // Wrap: a long folder path must not make the panel wider than it is.
+                    ui.add(egui::Label::new(rt).wrap());
+                    ui.end_row();
                 };
-                // Wrap: a long folder path must not make the panel wider than it is.
-                ui.add(egui::Label::new(rt).wrap());
-                ui.end_row();
-            };
-            row(ui, "Type", views::type_label(e), false);
-            if e.kind == EntryKind::File {
+                row(ui, "Type", views::type_label(e), false);
+                if e.kind == EntryKind::File {
+                    row(
+                        ui,
+                        "Size",
+                        format!("{} ({} bytes)", format_size(e.size), e.size),
+                        true,
+                    );
+                }
+                let modified = views::format_time(e.modified);
+                if !modified.is_empty() {
+                    row(ui, "Modified", modified, true);
+                }
+                let created = views::format_time(e.created);
+                if !created.is_empty() {
+                    row(ui, "Created", created, true);
+                }
+                let mut attrs = Vec::new();
+                if e.readonly {
+                    attrs.push("read-only");
+                }
+                if e.hidden {
+                    attrs.push("hidden");
+                }
+                if e.system {
+                    attrs.push("system");
+                }
+                if e.kind == EntryKind::Link {
+                    attrs.push("link / junction");
+                }
+                if !attrs.is_empty() {
+                    row(ui, "Attributes", attrs.join(", "), false);
+                }
                 row(
                     ui,
-                    "Size",
-                    format!("{} ({} bytes)", format_size(e.size), e.size),
+                    "Location",
+                    e.path
+                        .parent()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
                     true,
                 );
-            }
-            let modified = views::format_time(e.modified);
-            if !modified.is_empty() {
-                row(ui, "Modified", modified, true);
-            }
-            let created = views::format_time(e.created);
-            if !created.is_empty() {
-                row(ui, "Created", created, true);
-            }
-            let mut attrs = Vec::new();
-            if e.readonly {
-                attrs.push("read-only");
-            }
-            if e.hidden {
-                attrs.push("hidden");
-            }
-            if e.system {
-                attrs.push("system");
-            }
-            if e.kind == EntryKind::Link {
-                attrs.push("link / junction");
-            }
-            if !attrs.is_empty() {
-                row(ui, "Attributes", attrs.join(", "), false);
-            }
-            row(
-                ui,
-                "Location",
-                e.path
-                    .parent()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default(),
-                true,
-            );
-        });
+            });
+    });
 }
 
 pub fn header(ui: &mut Ui, e: &FileEntry) {

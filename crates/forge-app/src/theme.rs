@@ -271,7 +271,7 @@ pub fn card_frame(ctx: &egui::Context, highlight: bool) -> Frame {
         .stroke(stroke)
         .shadow(shadow)
         .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(8))
+        .inner_margin(Margin::same(6))
 }
 
 /// Shows `add_contents` in a [`card_frame`] that fills the available space.
@@ -564,12 +564,12 @@ pub fn apply(ctx: &egui::Context, dark: bool, accent: Accent, scale: f32) {
 
     ctx.global_style_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, 4.0);
-        s.spacing.button_padding = egui::vec2(8.0, 4.0);
-        s.spacing.interact_size.y = 24.0;
+        s.spacing.button_padding = egui::vec2(8.0, 3.0);
+        s.spacing.interact_size.y = 22.0;
         s.text_styles = [
             (
                 TextStyle::Small,
-                FontId::new(11.5, FontFamily::Proportional),
+                FontId::new(11.0, FontFamily::Proportional),
             ),
             (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
             (
