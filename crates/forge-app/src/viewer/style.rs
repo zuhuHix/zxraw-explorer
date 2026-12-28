@@ -13,13 +13,13 @@ pub const LABEL_COLORS: [Color32; 5] = [
     Color32::from_rgb(80, 140, 230),
     Color32::from_rgb(160, 100, 210),
 ];
-pub const CANVAS_BG: Color32 = Color32::from_rgb(17, 17, 19);
-pub const BAR_BG: Color32 = Color32::from_rgb(27, 28, 32);
+pub const CANVAS_BG: Color32 = Color32::from_rgb(16, 17, 19);
+pub const BAR_BG: Color32 = Color32::from_rgb(24, 25, 29);
 pub const BAR_BORDER: Color32 = Color32::from_rgb(44, 46, 52);
-pub const STRIP_BG: Color32 = Color32::from_rgb(22, 23, 26);
-pub const TEXT: Color32 = Color32::from_rgb(222, 224, 228);
-pub const MUTED: Color32 = Color32::from_rgb(138, 142, 150);
-pub const FAINT: Color32 = Color32::from_rgb(84, 87, 94);
+pub const STRIP_BG: Color32 = Color32::from_rgb(20, 21, 24);
+pub const TEXT: Color32 = Color32::from_rgb(232, 234, 238);
+pub const MUTED: Color32 = Color32::from_rgb(154, 158, 166);
+pub const FAINT: Color32 = Color32::from_rgb(104, 108, 116);
 pub const STAR: Color32 = Color32::from_rgb(250, 200, 60);
 pub const PICK: Color32 = Color32::from_rgb(90, 200, 110);
 pub const REJECT: Color32 = Color32::from_rgb(230, 80, 80);
@@ -98,6 +98,34 @@ pub fn draw_annotation(p: &Painter, r: Rect, a: Annotation, scale: f32) {
             );
         }
         _ => {}
+    }
+}
+
+/// Draws a crisp self-contained vector icon for filmstrip error states (video frame or warning).
+pub fn paint_strip_error_icon(p: &Painter, center: Pos2, video: bool, color: Color32) {
+    let st = Stroke::new(1.5, color);
+    if video {
+        let r = Rect::from_center_size(center, vec2(14.0, 11.0));
+        p.rect_stroke(r, 2.0, st, egui::StrokeKind::Middle);
+        p.add(egui::Shape::closed_line(
+            vec![
+                center + vec2(-1.5, -2.8),
+                center + vec2(3.0, 0.0),
+                center + vec2(-1.5, 2.8),
+            ],
+            st,
+        ));
+    } else {
+        p.add(egui::Shape::closed_line(
+            vec![
+                center + vec2(0.0, -6.0),
+                center + vec2(6.5, 5.5),
+                center + vec2(-6.5, 5.5),
+            ],
+            st,
+        ));
+        p.line_segment([center + vec2(0.0, -2.0), center + vec2(0.0, 1.5)], st);
+        p.circle_filled(center + vec2(0.0, 3.6), 1.0, color);
     }
 }
 

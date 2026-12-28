@@ -51,6 +51,15 @@ struct ChildLoad {
     error: Option<String>,
 }
 
+/// Cached listing of an ancestor or child-peek column in Miller Columns view.
+pub struct ColumnListing {
+    id: u64,
+    cancel: CancelToken,
+    pub entries: Vec<FileEntry>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
 /// Folders opened in place are listed by a small shared pool of workers, so opening many
 /// folders never starts one thread each.
 const SUBDIR_WORKERS: usize = 4;
@@ -279,6 +288,17 @@ pub struct Pane {
     pub archive: Option<ArchiveView>,
     /// The path may be inside an archive (by its name) and the listing has not said yet.
     archive_pending: bool,
+    /// Leftmost ancestor folder shown in Miller Columns view.
+    columns_root: Option<PathBuf>,
+    /// Background listings of ancestor and child-peek columns in Miller Columns view.
+    columns_cache: HashMap<PathBuf, ColumnListing>,
+    col_tx: Sender<ChildMsg>,
+    col_rx: Receiver<ChildMsg>,
+    next_col_id: u64,
+    /// Auto-select the first visible entry after drilling right in Miller Columns view.
+    columns_select_first: bool,
+    /// Ask the Miller Columns scroll area to reveal the active & preview columns.
+    pub columns_scroll_to_end: bool,
 }
 
 /// Whether typing in the file list filters it (Settings › Browsing). The app publishes the
@@ -306,6 +326,7 @@ fn next_listing_rev() -> u64 {
 impl Pane {
     pub fn new(path: PathBuf, sort: SortSpec, view: ViewMode) -> Self {
         let (child_tx, child_rx) = bounded(SUBDIR_BACKLOG);
+        let (col_tx, col_rx) = bounded(SUBDIR_BACKLOG);
         let mut p = Self {
             path: PathBuf::new(),
             back: Vec::new(),
@@ -351,6 +372,13 @@ impl Pane {
             pending_removal: None,
             archive: None,
             archive_pending: false,
+            columns_root: None,
+            columns_cache: HashMap::new(),
+            col_tx,
+            col_rx,
+            next_col_id: 1,
+            columns_select_first: false,
+            columns_scroll_to_end: false,
         };
         p.load_path(path);
         p
@@ -430,6 +458,7 @@ impl Pane {
             .map(|e| e.path.clone())
             .or_else(|| self.pending_select_keep.clone());
         let p = self.path.clone();
+        self.clear_columns_cache();
         self.load_path(p);
         self.selected.extend(keep);
         self.pending_select_keep = cursor;
@@ -691,6 +720,10 @@ impl Pane {
     fn poll_listing(&mut self) -> bool {
         let mut changed = self.sync_tree_view();
         changed |= self.poll_children();
+        if self.view == ViewMode::Columns {
+            changed |= self.poll_columns();
+            self.sync_columns();
+        }
         let Some(rx) = &self.rx else {
             if self.dirty_sort
                 && (!self.children_loading() || self.last_sort.elapsed().as_millis() >= 150)
@@ -806,10 +839,18 @@ impl Pane {
         if changed && !self.is_loading() {
             if let Some(name) = self.pending_select.take() {
                 self.select_name(&name);
+                self.columns_select_first = false;
             }
             // By path: names repeat across open folders. An item that is gone leaves no cursor.
             if let Some(path) = self.pending_select_keep.take() {
                 self.cursor = self.row_of(&path);
+            }
+            if self.columns_select_first {
+                self.columns_select_first = false;
+                if self.cursor.is_none() && !self.visible.is_empty() {
+                    self.click(0, false, false);
+                    self.scroll_to_cursor = true;
+                }
             }
         }
         changed
@@ -819,6 +860,9 @@ impl Pane {
         let cursor_path = self.cursor_entry().map(|e| e.path.clone());
         let anchor_path = self.anchor.and_then(|a| self.entry_at(a)).map(|e| e.path.clone());
         listing::sort_entries(&mut self.entries, self.sort);
+        for col in self.columns_cache.values_mut() {
+            listing::sort_entries(&mut col.entries, self.sort);
+        }
         // Row indices are stale until `visible` is rebuilt; nothing may read them.
         self.visible.clear();
         self.listing_changed();
@@ -1353,9 +1397,11 @@ impl Pane {
         self.children.values().any(|c| c.loading)
     }
 
-    /// Listing the folder or a folder opened in place (the app keeps repainting).
+    /// Listing the folder, a folder opened in place, or Miller column ancestors/peeks.
     pub fn is_busy(&self) -> bool {
-        self.is_loading() || self.children_loading()
+        self.is_loading()
+            || self.children_loading()
+            || self.columns_cache.values().any(|c| c.loading)
     }
 
     /// Why an open folder could not be listed.
@@ -1656,12 +1702,20 @@ impl Pane {
     }
 
     /// Leaving details view closes the tree (the open folders stay remembered); coming back
-    /// lists them again.
+    /// lists them again. Leaving columns view drops its cached ancestor/peek columns.
     fn sync_tree_view(&mut self) -> bool {
         if self.view == self.tree_view {
             return false;
         }
+        let prev = self.tree_view;
         self.tree_view = self.view;
+        if prev == ViewMode::Columns && self.view != ViewMode::Columns {
+            self.clear_columns_cache();
+        }
+        if self.view == ViewMode::Columns {
+            self.columns_scroll_to_end = true;
+            self.sync_columns();
+        }
         // Leaving details view closes every open folder: like closing one.
         self.reshape(true, |pane| {
             if pane.view != ViewMode::Details {
@@ -1683,6 +1737,254 @@ impl Pane {
             }
         });
         true
+    }
+
+    // -----------------------------------------------------------------------
+    // Miller Columns view
+    // -----------------------------------------------------------------------
+
+    /// Ordered directory chain from the column anchor root down to `self.path` (inclusive),
+    /// capped at 8 columns so deeply nested trees remain responsive and readable.
+    pub fn columns_chain(&self) -> Vec<PathBuf> {
+        if self.path.as_os_str().is_empty() {
+            return Vec::new();
+        }
+        let anchor = self
+            .columns_root
+            .as_deref()
+            .filter(|root| self.path.starts_with(root))
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                self.path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty() && !forge_core::netpath::is_network_path(p))
+                    .map(Path::to_path_buf)
+            })
+            .unwrap_or_else(|| self.path.clone());
+
+        let mut chain = Vec::new();
+        let mut cur = self.path.as_path();
+        loop {
+            chain.push(cur.to_path_buf());
+            if cur == anchor || chain.len() >= 8 {
+                break;
+            }
+            let Some(parent) = cur.parent().filter(|p| !p.as_os_str().is_empty() && *p != cur)
+            else {
+                break;
+            };
+            cur = parent;
+        }
+        chain.reverse();
+        chain
+    }
+
+    /// Child directory to preview in a live peek column to the right of the active column,
+    /// when the cursor rests on a browsable folder (or archive).
+    pub fn columns_peek_dir(&self) -> Option<PathBuf> {
+        let e = self.cursor_entry()?;
+        let browsable = e.kind == EntryKind::Dir
+            || (e.kind == EntryKind::File && forge_core::archive::is_archive_name(&e.path));
+        browsable.then(|| e.path.clone())
+    }
+
+    /// Cached listing for an ancestor or child-peek column.
+    pub fn column_listing(&self, dir: &Path) -> Option<&ColumnListing> {
+        self.columns_cache.get(dir)
+    }
+
+    /// Visible entries of a cached column after applying this pane's hidden/system rules.
+    pub fn column_visible_entries<'a>(&'a self, dir: &Path) -> Vec<&'a FileEntry> {
+        let Some(col) = self.columns_cache.get(dir) else {
+            return Vec::new();
+        };
+        col.entries
+            .iter()
+            .filter(|e| (self.show_hidden || !e.hidden) && (self.show_system || !e.system))
+            .collect()
+    }
+
+    /// Ensures every ancestor column and the active child-peek column are queued for loading,
+    /// pruning columns that are no longer part of the chain.
+    pub fn sync_columns(&mut self) {
+        if self.path.as_os_str().is_empty() {
+            return;
+        }
+        let reset_root = self
+            .columns_root
+            .as_deref()
+            .is_none_or(|root| !self.path.starts_with(root));
+        if reset_root {
+            self.columns_root = self
+                .path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty() && !forge_core::netpath::is_network_path(p))
+                .map(Path::to_path_buf)
+                .or_else(|| Some(self.path.clone()));
+        }
+        let chain = self.columns_chain();
+        let mut wanted: Vec<PathBuf> = chain
+            .iter()
+            .filter(|p| *p != &self.path)
+            .cloned()
+            .collect();
+        if let Some(peek) = self.columns_peek_dir() {
+            if !wanted.contains(&peek) && peek != self.path {
+                wanted.push(peek);
+            }
+        }
+        self.columns_cache.retain(|dir, col| {
+            let keep = wanted.contains(dir);
+            if !keep {
+                col.cancel.cancel();
+            }
+            keep
+        });
+        for dir in wanted {
+            if !self.columns_cache.contains_key(&dir) {
+                self.start_column_load(dir);
+            }
+        }
+    }
+
+    fn start_column_load(&mut self, dir: PathBuf) {
+        let id = self.next_col_id;
+        self.next_col_id += 1;
+        let cancel = CancelToken::new();
+        let job = ListJob {
+            id,
+            dir: dir.clone(),
+            cancel: cancel.clone(),
+            tx: self.col_tx.clone(),
+        };
+        let loading = subdir_queue().send(job).is_ok();
+        let error = (!loading).then(|| "the folder could not be listed".to_string());
+        self.columns_cache.insert(
+            dir,
+            ColumnListing {
+                id,
+                cancel,
+                entries: Vec::new(),
+                loading,
+                error,
+            },
+        );
+    }
+
+    fn poll_columns(&mut self) -> bool {
+        let mut changed = false;
+        let mut rows = 0;
+        for _ in 0..64 {
+            if rows >= ROWS_PER_FRAME {
+                break;
+            }
+            let Ok((id, dir, msg)) = self.col_rx.try_recv() else {
+                break;
+            };
+            if let ListMsg::Batch(b) = &msg {
+                rows += b.len();
+            }
+            let Some(col) = self.columns_cache.get_mut(&dir).filter(|c| c.id == id) else {
+                continue;
+            };
+            match msg {
+                ListMsg::Batch(b) => {
+                    col.entries.extend(b);
+                    changed = true;
+                }
+                ListMsg::Done { .. } => {
+                    col.loading = false;
+                    col.error = None;
+                    listing::sort_entries(&mut col.entries, self.sort);
+                    changed = true;
+                }
+                ListMsg::Failed(e) => {
+                    col.loading = false;
+                    col.error = Some(e);
+                    changed = true;
+                }
+                ListMsg::IsFile | ListMsg::Archive(_) => {
+                    col.loading = false;
+                }
+            }
+        }
+        changed
+    }
+
+    fn clear_columns_cache(&mut self) {
+        for col in self.columns_cache.values() {
+            col.cancel.cancel();
+        }
+        self.columns_cache.clear();
+    }
+
+    /// Right arrow in Miller Columns view: step into the selected folder (or archive),
+    /// keeping parent columns visible to the left.
+    pub fn columns_right(&mut self) -> bool {
+        if let Some(target) = self.columns_peek_dir() {
+            if self.columns_root.is_none() {
+                self.columns_root = Some(self.path.clone());
+            }
+            self.navigate(target);
+            self.columns_select_first = true;
+            self.columns_scroll_to_end = true;
+            return true;
+        }
+        if self.cursor.is_none() && !self.visible.is_empty() {
+            self.click(0, false, false);
+            self.scroll_to_cursor = true;
+            return true;
+        }
+        false
+    }
+
+    /// Left arrow in Miller Columns view: step up to the parent folder with the child folder
+    /// highlighted, shifting the column anchor up if we were at the leftmost column.
+    pub fn columns_left(&mut self) -> bool {
+        let Some(parent) = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && *p != self.path)
+            .map(Path::to_path_buf)
+        else {
+            return false;
+        };
+        if self
+            .columns_root
+            .as_deref()
+            .is_some_and(|root| root == self.path || !parent.starts_with(root))
+        {
+            self.columns_root = Some(parent.clone());
+        }
+        self.up();
+        self.columns_scroll_to_end = true;
+        true
+    }
+
+    /// Navigate from clicking a row in an ancestor or child-peek column.
+    pub fn columns_navigate_to(&mut self, dir: PathBuf, select_name: Option<String>) {
+        let select_first = select_name.is_none();
+        if dir == self.path {
+            if let Some(name) = select_name {
+                self.select_name(&name);
+            }
+            return;
+        }
+        if self.columns_root.is_none() {
+            self.columns_root = Some(self.path.clone());
+        } else if let Some(root) = &self.columns_root
+            && !dir.starts_with(root)
+        {
+            self.columns_root = Some(dir.clone());
+        }
+        self.navigate(dir);
+        if let Some(name) = select_name {
+            self.set_pending_select(name);
+            self.columns_select_first = false;
+        } else {
+            self.columns_select_first = select_first;
+        }
+        self.columns_scroll_to_end = true;
     }
 
     /// Change the tree's shape, then rebuild the rows. `change` may remove entries, which

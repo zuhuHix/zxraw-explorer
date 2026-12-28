@@ -15,7 +15,7 @@ mod cache;
 mod canvas;
 mod chrome;
 pub(crate) mod cull;
-mod decode;
+pub(crate) mod decode;
 mod loader;
 mod meta;
 mod style;

@@ -630,11 +630,13 @@ fn browsing_page(ui: &mut egui::Ui, settings: &mut Settings) {
             .selected_text(match *settings.default_view {
                 ViewMode::Details => "Details",
                 ViewMode::Grid => "Thumbnail grid",
+                ViewMode::Columns => "Columns",
             })
             .show_ui(ui, |ui| {
                 settings.default_view.edit(|view| {
                     ui.selectable_value(view, ViewMode::Details, "Details");
                     ui.selectable_value(view, ViewMode::Grid, "Thumbnail grid");
+                    ui.selectable_value(view, ViewMode::Columns, "Columns");
                 });
             });
     });

@@ -159,6 +159,7 @@ pub enum ViewMode {
     #[default]
     Details,
     Grid,
+    Columns,
 }
 
 /// What typing a name in the file list does.

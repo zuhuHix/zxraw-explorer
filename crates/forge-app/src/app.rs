@@ -8,6 +8,7 @@ use forge_core::model::format_size;
 
 use crate::commands::Cmd;
 use crate::folder_sizes::FolderSize;
+use crate::icons::{self, Icon};
 use crate::pane::{LoadState, Pane};
 use crate::settings::{self, Paths, Session, Settings, TabSession, ThemeChoice, ViewMode};
 use crate::theme;
@@ -151,6 +152,7 @@ pub struct ZxrawApp {
     /// The window's own OLE drop target (see `dnd::external`).
     pub os_drop: crate::dnd::external::OsDrop,
     pub viewer: Option<crate::viewer::Viewer>,
+    pub quicklook: crate::quicklook::QuickLook,
     /// The XDND drag-out running on Linux (see `dragout`); the UI keeps running meanwhile.
     #[cfg(target_os = "linux")]
     pub drag_out: Option<crate::dragout::LinuxDragOut>,
@@ -318,6 +320,7 @@ impl ZxrawApp {
             #[cfg(target_os = "linux")]
             drag_out: None,
             viewer: None,
+            quicklook: crate::quicklook::QuickLook::default(),
             notices: Default::default(),
             launch_photo: None,
             instance: None,
@@ -630,9 +633,19 @@ impl ZxrawApp {
                 }
             }
             TogglePreview => self.show_preview = !self.show_preview,
+            QuickLook => {
+                let mut ql = std::mem::take(&mut self.quicklook);
+                ql.toggle(self.pane_mut());
+                self.quicklook = ql;
+            }
             ToggleSidebar => self.show_sidebar = !self.show_sidebar,
             ViewDetails => self.pane_mut().view = ViewMode::Details,
             ViewGrid => self.pane_mut().view = ViewMode::Grid,
+            ViewColumns => {
+                let pane = self.pane_mut();
+                pane.view = ViewMode::Columns;
+                pane.columns_scroll_to_end = true;
+            }
             ThumbsBigger => self.settings.thumb_size = (self.settings.thumb_size * 1.2).min(512.0),
             ThumbsSmaller => self.settings.thumb_size = (self.settings.thumb_size / 1.2).max(64.0),
             CommandPalette => self.palette = Some(crate::palette::Palette::default()),
@@ -726,6 +739,7 @@ impl ZxrawApp {
     fn handle_keys(&mut self, ctx: &egui::Context) {
         // While the settings page is capturing a new shortcut, the keys belong to it.
         if self.viewer.is_some()
+            || self.quicklook.open
             || self.palette.is_some()
             || crate::actions::modal_open(self)
             || self.ops.settings_ui.capture.is_some()
@@ -863,10 +877,18 @@ impl ZxrawApp {
                 Key::ArrowRight if grid_cols > 1 => pane.move_cursor(1, m.shift, m.command),
                 Key::ArrowLeft if grid_cols > 1 => pane.move_cursor(-1, m.shift, m.command),
                 Key::ArrowRight if !m.shift && !m.command => {
-                    pane.tree_right();
+                    if pane.view == ViewMode::Columns {
+                        pane.columns_right();
+                    } else {
+                        pane.tree_right();
+                    }
                 }
                 Key::ArrowLeft if !m.shift && !m.command => {
-                    pane.tree_left();
+                    if pane.view == ViewMode::Columns {
+                        pane.columns_left();
+                    } else {
+                        pane.tree_left();
+                    }
                 }
                 Key::PageDown => pane.move_cursor(page, m.shift, m.command),
                 Key::PageUp => pane.move_cursor(-page, m.shift, m.command),
@@ -919,8 +941,10 @@ impl ZxrawApp {
 
     fn tab_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             let mut close = None;
             let mut select = None;
+            let p = theme::palette(ui.ctx());
             for (i, t) in self.tabs.iter().enumerate() {
                 let title = match &t.right {
                     Some(r) => format!("{} | {}", t.left.title(), r.title()),
@@ -932,21 +956,25 @@ impl ZxrawApp {
                     title
                 };
                 let selected = i == self.active;
-                // The active tab is a raised chip in the card colour with a glowing accent
-                // bar beneath; the others are recessed plain text until hovered.
+                // Active tab sits in the content card surface with a quiet hairline & accent bar.
                 let r = if selected {
-                    let p = theme::palette(ui.ctx());
-                    let shadow = ui.painter().add(egui::Shape::Noop);
-                    let text = RichText::new(title).color(ui.visuals().strong_text_color());
-                    let button = egui::Button::new(text).selected(true).fill(p.content).stroke(egui::Stroke::new(1.0, p.card_border));
-                    let r = ui.add(button.corner_radius(8).min_size(egui::vec2(0.0, 26.0)));
-                    let lift = egui::Shadow { offset: [0, 2], blur: 8, spread: 0, color: egui::Color32::from_black_alpha(if p.dark { 90 } else { 18 }) };
-                    ui.painter().set(shadow, lift.as_shape(r.rect, egui::CornerRadius::same(8)));
+                    let text = RichText::new(title).color(p.text);
+                    let button = egui::Button::new(text)
+                        .selected(true)
+                        .fill(p.content)
+                        .stroke(egui::Stroke::new(1.0, p.card_border));
+                    let r = ui.add(button.corner_radius(8).min_size(egui::vec2(0.0, 28.0)));
                     theme::paint_indicator(ui, r.rect, false);
                     r
                 } else {
-                    let text = RichText::new(title).color(theme::muted(ui));
-                    ui.add(egui::Button::new(text).selected(false).frame_when_inactive(false).corner_radius(8).min_size(egui::vec2(0.0, 26.0)))
+                    let text = RichText::new(title).color(p.text_muted);
+                    ui.add(
+                        egui::Button::new(text)
+                            .selected(false)
+                            .frame_when_inactive(false)
+                            .corner_radius(8)
+                            .min_size(egui::vec2(0.0, 28.0)),
+                    )
                 };
                 if r.clicked() {
                     select = Some(i);
@@ -960,7 +988,12 @@ impl ZxrawApp {
                         ui.close();
                     }
                 });
-                if selected && self.tabs.len() > 1 && ui.small_button("×").on_hover_text("Close tab").clicked() {
+                if selected
+                    && self.tabs.len() > 1
+                    && icons::button(ui, Icon::Close, false, true)
+                        .on_hover_text("Close tab")
+                        .clicked()
+                {
                     close = Some(i);
                 }
             }
@@ -970,7 +1003,14 @@ impl ZxrawApp {
             if let Some(i) = close {
                 self.close_tab(i);
             }
-            if ui.add(theme::ghost_button("+")).on_hover_text(crate::commands::tooltip("New tab", Cmd::NewTab, &self.settings.keybindings)).clicked() {
+            if icons::button(ui, Icon::Plus, false, true)
+                .on_hover_text(crate::commands::tooltip(
+                    "New tab",
+                    Cmd::NewTab,
+                    &self.settings.keybindings,
+                ))
+                .clicked()
+            {
                 self.run(Cmd::NewTab, &ui.ctx().clone());
             }
         });
@@ -978,48 +1018,145 @@ impl ZxrawApp {
 
     fn toolbar(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        let palette = theme::palette(&ctx);
         ui.horizontal(|ui| {
             let p = self.pane();
             let (cb, cf) = (p.can_back(), p.can_forward());
-            ui.spacing_mut().item_spacing.x = 2.0;
-            if ui.add_enabled(cb, theme::ghost_button("⏴")).on_hover_text(crate::commands::tooltip("Back", Cmd::Back, &self.settings.keybindings)).clicked() {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if icons::button(ui, Icon::Back, false, cb)
+                .on_hover_text(crate::commands::tooltip(
+                    "Back",
+                    Cmd::Back,
+                    &self.settings.keybindings,
+                ))
+                .clicked()
+            {
                 self.run(Cmd::Back, &ctx);
             }
-            if ui.add_enabled(cf, theme::ghost_button("⏵")).on_hover_text(crate::commands::tooltip("Forward", Cmd::Forward, &self.settings.keybindings)).clicked() {
+            if icons::button(ui, Icon::Forward, false, cf)
+                .on_hover_text(crate::commands::tooltip(
+                    "Forward",
+                    Cmd::Forward,
+                    &self.settings.keybindings,
+                ))
+                .clicked()
+            {
                 self.run(Cmd::Forward, &ctx);
             }
-            if ui.add(theme::ghost_button("⏶")).on_hover_text(crate::commands::tooltip("Up", Cmd::Up, &self.settings.keybindings)).clicked() {
+            if icons::button(ui, Icon::Up, false, true)
+                .on_hover_text(crate::commands::tooltip(
+                    "Up",
+                    Cmd::Up,
+                    &self.settings.keybindings,
+                ))
+                .clicked()
+            {
                 self.run(Cmd::Up, &ctx);
             }
-            if ui.add(theme::ghost_button("⟳")).on_hover_text(crate::commands::tooltip("Refresh", Cmd::Refresh, &self.settings.keybindings)).clicked() {
+            if icons::button(ui, Icon::Refresh, false, true)
+                .on_hover_text(crate::commands::tooltip(
+                    "Refresh",
+                    Cmd::Refresh,
+                    &self.settings.keybindings,
+                ))
+                .clicked()
+            {
                 self.run(Cmd::Refresh, &ctx);
             }
             ui.add_space(4.0);
 
             // Right-aligned controls first so the address bar gets the remaining width.
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(theme::ghost_button("⚙")).on_hover_text(crate::commands::tooltip("Settings", Cmd::Settings, &self.settings.keybindings)).clicked() {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if icons::button(ui, Icon::Settings, false, true)
+                    .on_hover_text(crate::commands::tooltip(
+                        "Settings",
+                        Cmd::Settings,
+                        &self.settings.keybindings,
+                    ))
+                    .clicked()
+                {
                     self.run(Cmd::Settings, &ctx);
                 }
-                if ui.add(theme::ghost_button("☰")).on_hover_text(crate::commands::tooltip("Command palette", Cmd::CommandPalette, &self.settings.keybindings)).clicked() {
+                if icons::button(ui, Icon::CommandPalette, false, true)
+                    .on_hover_text(crate::commands::tooltip(
+                        "Command palette",
+                        Cmd::CommandPalette,
+                        &self.settings.keybindings,
+                    ))
+                    .clicked()
+                {
                     self.run(Cmd::CommandPalette, &ctx);
                 }
                 ui.add_space(4.0);
+
+                // Segmented view switcher: Details | Grid | Columns.
                 let view = self.pane().view;
-                if theme::pill_toggle(ui, view == ViewMode::Grid, "▦").on_hover_text("Thumbnails").clicked() {
-                    self.run(Cmd::ViewGrid, &ctx);
+                let tip_det = crate::commands::tooltip(
+                    "Details",
+                    Cmd::ViewDetails,
+                    &self.settings.keybindings,
+                );
+                let tip_grid = crate::commands::tooltip(
+                    "Thumbnails",
+                    Cmd::ViewGrid,
+                    &self.settings.keybindings,
+                );
+                let tip_cols = crate::commands::tooltip(
+                    "Columns",
+                    Cmd::ViewColumns,
+                    &self.settings.keybindings,
+                );
+                if let Some(chosen) = icons::segmented(
+                    ui,
+                    [
+                        (Icon::ViewDetails, tip_det.as_str(), view == ViewMode::Details),
+                        (Icon::ViewGrid, tip_grid.as_str(), view == ViewMode::Grid),
+                        (Icon::ViewColumns, tip_cols.as_str(), view == ViewMode::Columns),
+                    ],
+                ) {
+                    match chosen {
+                        0 => self.run(Cmd::ViewDetails, &ctx),
+                        1 => self.run(Cmd::ViewGrid, &ctx),
+                        2 => self.run(Cmd::ViewColumns, &ctx),
+                        _ => {}
+                    }
                 }
-                if theme::pill_toggle(ui, view == ViewMode::Details, "☷").on_hover_text("Details").clicked() {
-                    self.run(Cmd::ViewDetails, &ctx);
-                }
+                ui.add_space(4.0);
+
                 let dual = self.tab().right.is_some();
-                if theme::pill_toggle(ui, dual, "◫").on_hover_text(crate::commands::tooltip("Dual pane", Cmd::ToggleDualPane, &self.settings.keybindings)).clicked() {
+                if icons::button(ui, Icon::DualPane, dual, true)
+                    .on_hover_text(crate::commands::tooltip(
+                        "Dual pane",
+                        Cmd::ToggleDualPane,
+                        &self.settings.keybindings,
+                    ))
+                    .clicked()
+                {
                     self.run(Cmd::ToggleDualPane, &ctx);
                 }
-                if theme::pill_toggle(ui, self.show_preview, "▣").on_hover_text(crate::commands::tooltip("Preview panel", Cmd::TogglePreview, &self.settings.keybindings)).clicked() {
+                if icons::button(ui, Icon::PreviewPanel, self.show_preview, true)
+                    .on_hover_text(crate::commands::tooltip(
+                        "Preview panel",
+                        Cmd::TogglePreview,
+                        &self.settings.keybindings,
+                    ))
+                    .clicked()
+                {
                     self.run(Cmd::TogglePreview, &ctx);
                 }
-                ui.add_space(6.0);
+                if icons::button(ui, Icon::QuickLook, self.quicklook.open, true)
+                    .on_hover_text(crate::commands::tooltip(
+                        "Quick Look",
+                        Cmd::QuickLook,
+                        &self.settings.keybindings,
+                    ))
+                    .clicked()
+                {
+                    self.run(Cmd::QuickLook, &ctx);
+                }
+                ui.add_space(4.0);
+
                 // With the preview open, the filter starts where the preview card does (last
                 // frame's panel edge), so the address bar ends in line with the listing.
                 let preview_left = self
@@ -1028,40 +1165,82 @@ impl ZxrawApp {
                     .flatten()
                     .map(|s| s.outer_rect.left());
                 let (filter_width, gap) = match preview_left {
-                    Some(left) => ((ui.available_rect_before_wrap().right() - left).max(100.0), 8.0),
-                    None => (240.0, 4.0),
+                    Some(left) => ((ui.available_rect_before_wrap().right() - left).max(120.0), 8.0),
+                    None => (208.0, 8.0),
                 };
-                // Filter box: a rounded pill with a search icon.
+                // Filter field with vector search icon and optional clear button.
                 let mut filter = self.pane().filter_text.clone();
                 let err = self.pane().filter_error.clone();
-                let fr = ui
-                    .scope(|ui| {
-                        theme::pill_field_style(ui);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut filter)
-                                .prefix(RichText::new("🔍").color(theme::muted(ui)))
-                                .hint_text("Filter  (e.g. ext:cr3 size:>20mb)")
-                                .background_color(theme::palette(ui.ctx()).field)
-                                .margin(egui::Margin::symmetric(10, 4))
-                                .desired_width(filter_width),
-                        )
+                let mut clear_filter = false;
+                let fr = egui::Frame::new()
+                    .fill(palette.field)
+                    .stroke(egui::Stroke::new(1.0, palette.card_border))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.set_width(filter_width - 16.0);
+                        ui.set_height(24.0);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (ir, _) =
+                                ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                            icons::paint(
+                                ui.painter(),
+                                ir.center(),
+                                13.0,
+                                Icon::Search,
+                                palette.text_muted,
+                            );
+                            let clear_w = if filter.is_empty() { 0.0 } else { 18.0 };
+                            let text_w = (ui.available_width() - clear_w).max(40.0);
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut filter)
+                                    .frame(egui::Frame::NONE)
+                                    .hint_text("Filter")
+                                    .desired_width(text_w),
+                            );
+                            if !filter.is_empty() {
+                                let (cr, cresp) = ui.allocate_exact_size(
+                                    egui::vec2(16.0, 16.0),
+                                    egui::Sense::click(),
+                                );
+                                icons::paint(
+                                    ui.painter(),
+                                    cr.center(),
+                                    10.0,
+                                    Icon::Close,
+                                    if cresp.hovered() {
+                                        palette.text
+                                    } else {
+                                        palette.text_muted
+                                    },
+                                );
+                                if cresp.on_hover_text("Clear filter (Esc)").clicked() {
+                                    clear_filter = true;
+                                }
+                            }
+                            r
+                        })
+                        .inner
                     })
                     .inner;
                 ui.add_space(gap);
                 let fr = match &err {
-                    Some(e) => fr.on_hover_text(format!("Query error — using plain text match:\n{e}")),
-                    None => fr,
+                    Some(e) => fr.on_hover_text(format!(
+                        "Query error (using plain text match):\n{e}"
+                    )),
+                    None => fr.on_hover_text("Filter folder (e.g. ext:cr3 size:>20mb)"),
                 };
                 if self.focus_filter {
                     fr.request_focus();
                     self.focus_filter = false;
                 }
-                if fr.changed() {
+                if clear_filter {
+                    self.pane_mut().set_filter(String::new());
+                } else if fr.changed() {
                     self.pane_mut().set_filter(filter);
                 }
                 if fr.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
-                    // Same order as Esc in the list: the filter, then sticky selection, then
-                    // the selection. The field gives up focus either way.
                     self.pane_mut().escape();
                     fr.surrender_focus();
                 }
@@ -1077,7 +1256,9 @@ impl ZxrawApp {
 
     fn status_bar(&mut self, ui: &mut Ui) {
         let mut summary = std::mem::take(&mut self.selection_summary);
+        let palette = theme::palette(ui.ctx());
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
             let p = self.pane();
             let n = p.visible.len();
             let total = p.entries.len();
@@ -1093,7 +1274,7 @@ impl ZxrawApp {
                 if sel > 0 {
                     let measuring = summary.measuring(&self.ops.folder_sizes);
                     s += &format!(
-                        "   ·   {sel} selected ({})",
+                        "  ·  {sel} selected ({})",
                         selection_size_text(size, measuring)
                     );
                     if !summary.media.is_empty() {
@@ -1106,17 +1287,19 @@ impl ZxrawApp {
                     }
                 }
             }
-            ui.label(s);
+            ui.label(RichText::new(s).small().monospace().color(palette.text_muted));
             let mut end_sticky = false;
             if !p.filter_text.is_empty() {
-                ui.add_space(8.0);
-                let text = RichText::new(format!("🔍 Filtered: “{}”", p.filter_text.trim()))
-                    .color(theme::accent(ui.ctx()));
-                ui.label(text).on_hover_text("Only names matching the filter are listed. Esc clears it.");
+                let (ir, _) = ui.allocate_exact_size(egui::vec2(12.0, 14.0), egui::Sense::hover());
+                icons::paint(ui.painter(), ir.center(), 11.0, Icon::Search, palette.accent);
+                let text = RichText::new(format!("Filtered: \"{}\"", p.filter_text.trim()))
+                    .small()
+                    .color(palette.accent);
+                ui.label(text)
+                    .on_hover_text("Only names matching the filter are listed. Esc clears it.");
             }
             if p.sticky {
-                ui.add_space(8.0);
-                let text = RichText::new("📌 Sticky selection").color(theme::accent(ui.ctx()));
+                let text = RichText::new("Sticky selection").small().color(palette.accent);
                 end_sticky = ui
                     .selectable_label(true, text)
                     .on_hover_text(crate::commands::tooltip(
@@ -1129,27 +1312,54 @@ impl ZxrawApp {
             match &p.load {
                 LoadState::Loading { since } if since.elapsed() > Duration::from_millis(200) => {
                     ui.spinner();
-                    // A compressed tar is decoded to its end to list it: say how far.
                     let text = match crate::archive_ui::listing_progress(&p.path) {
-                        Some(done) => format!("Reading the archive… {:.0}%", done * 100.0),
+                        Some(done) => format!("Reading archive… {:.0}%", done * 100.0),
                         None => "Loading…".to_owned(),
                     };
-                    ui.label(RichText::new(text).color(theme::muted(ui)));
+                    ui.label(RichText::new(text).small().color(palette.text_muted));
                     ui.ctx().request_repaint_after(Duration::from_millis(250));
                 }
                 LoadState::Ready { errors } if *errors > 0 => {
+                    let (ir, _) =
+                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    icons::paint(
+                        ui.painter(),
+                        ir.center(),
+                        12.0,
+                        Icon::Warning,
+                        ui.visuals().warn_fg_color,
+                    );
                     ui.label(
-                        RichText::new(format!("⚠ {errors} entries could not be read"))
+                        RichText::new(format!("{errors} entries could not be read"))
+                            .small()
                             .color(ui.visuals().warn_fg_color),
                     );
                 }
                 LoadState::Failed(e) => {
-                    ui.label(RichText::new(format!("⚠ {e}")).color(ui.visuals().error_fg_color));
+                    let (ir, _) =
+                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    icons::paint(
+                        ui.painter(),
+                        ir.center(),
+                        12.0,
+                        Icon::Warning,
+                        ui.visuals().error_fg_color,
+                    );
+                    ui.label(
+                        RichText::new(e.as_str())
+                            .small()
+                            .color(ui.visuals().error_fg_color),
+                    );
                 }
                 _ => {}
             }
             if let Some(branch) = self.ops.git.repo_for(&p.path).and_then(|r| r.branch.as_deref()) {
-                ui.label(RichText::new(format!("   ·   Git: {branch}")).color(theme::muted(ui)));
+                ui.label(
+                    RichText::new(format!("·  Git: {branch}"))
+                        .small()
+                        .monospace()
+                        .color(palette.text_muted),
+                );
             }
             if end_sticky {
                 self.pane_mut().sticky = false;
@@ -1174,13 +1384,34 @@ impl ZxrawApp {
                 Side::Right => tab.right.as_mut().expect("right pane"),
             };
             if dual {
-                // Mini header for each pane so it's obvious which one has focus.
-                let (txt, col) = if focused {
-                    (pane.path.to_string_lossy().into_owned(), theme::accent(ui.ctx()))
-                } else {
-                    (pane.path.to_string_lossy().into_owned(), ui.visuals().weak_text_color())
-                };
-                ui.label(RichText::new(txt).small().color(col));
+                // Single-line truncated header for each pane so long paths never wrap awkwardly.
+                let pal = theme::palette(ui.ctx());
+                let title = pane.title();
+                let full_path = pane.path.to_string_lossy().into_owned();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if focused {
+                        let (dot, _) =
+                            ui.allocate_exact_size(egui::vec2(6.0, 16.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 3.0, pal.accent);
+                    }
+                    ui.label(
+                        RichText::new(title)
+                            .small()
+                            .color(if focused { pal.text } else { pal.text_muted }),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&full_path)
+                                .small()
+                                .monospace()
+                                .color(pal.text_muted),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&full_path);
+                });
+                ui.add_space(4.0);
             }
             let failed = match &pane.load {
                 LoadState::Failed(e) if pane.entries.is_empty() => Some(e.clone()),
@@ -1191,9 +1422,10 @@ impl ZxrawApp {
                     ui.add_space(40.0);
                     ui.vertical_centered(|ui| {
                         ui.label(RichText::new("This folder can't be opened").heading());
-                        ui.label(e);
-                        ui.add_space(8.0);
-                        if ui.button("Retry").clicked() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(e).color(theme::muted(ui)));
+                        ui.add_space(12.0);
+                        if ui.add(theme::secondary_button(ui.ctx(), "Retry")).clicked() {
                             pane.refresh();
                         }
                     });
@@ -1216,11 +1448,40 @@ impl ZxrawApp {
                         (ViewMode::Grid, None) => {
                             views::grid(ui, pane, focused, id, thumb_size, &mut none)
                         }
+                        (ViewMode::Columns, _) => {
+                            let mut preview_ctx = crate::columns_view::ColumnsPreviewCtx {
+                                text_preview: &mut ops.text_preview,
+                                meta: &mut ops.meta,
+                            };
+                            crate::columns_view::columns(
+                                ui,
+                                pane,
+                                focused,
+                                id,
+                                &mut none,
+                                &mut preview_ctx,
+                            )
+                        }
                     }
                 }
                 None => match pane.view {
-                    ViewMode::Details => views::details(ui, pane, focused, id, &ops.grid_provider()),
-                    ViewMode::Grid => views::grid(ui, pane, focused, id, thumb_size, &mut ops.grid_provider()),
+                    ViewMode::Details => {
+                        views::details(ui, pane, focused, id, &ops.grid_provider())
+                    }
+                    ViewMode::Grid => {
+                        views::grid(ui, pane, focused, id, thumb_size, &mut ops.grid_provider())
+                    }
+                    ViewMode::Columns => {
+                        let (mut thumbs, mut preview_ctx) = ops.columns_providers();
+                        crate::columns_view::columns(
+                            ui,
+                            pane,
+                            focused,
+                            id,
+                            &mut thumbs,
+                            &mut preview_ctx,
+                        )
+                    }
                 },
             }
         };
@@ -1365,15 +1626,15 @@ impl eframe::App for ZxrawApp {
         // The tab strip, toolbar, sidebar and status bar are one continuous chrome surface;
         // the listing and the preview float on it as raised cards.
         egui::Panel::top("tabs")
-            .frame(theme::chrome_frame(&ctx, egui::Margin { left: 8, right: 8, top: 6, bottom: 2 }))
+            .frame(theme::chrome_frame(&ctx, egui::Margin { left: 8, right: 8, top: 8, bottom: 4 }))
             .show_separator_line(false)
             .show(ui, |ui| self.tab_bar(ui));
         egui::Panel::top("toolbar")
-            .frame(theme::chrome_frame(&ctx, egui::Margin::symmetric(8, 5)))
+            .frame(theme::chrome_frame(&ctx, egui::Margin::symmetric(8, 4)))
             .show_separator_line(false)
             .show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("status")
-            .frame(theme::chrome_frame(&ctx, egui::Margin { left: 12, right: 12, top: 0, bottom: 4 }))
+            .frame(theme::chrome_frame(&ctx, egui::Margin { left: 12, right: 12, top: 0, bottom: 8 }))
             .show_separator_line(false)
             .show(ui, |ui| self.status_bar(ui));
         if self.show_sidebar {
@@ -1420,6 +1681,7 @@ impl eframe::App for ZxrawApp {
         });
 
         crate::layouts::show(self, &ctx);
+        crate::quicklook::QuickLook::show(self, &ctx);
         crate::actions::modals(self, ui);
         crate::notices::show(self, &ctx);
         self.palette_ui(&ctx);
@@ -1488,10 +1750,43 @@ impl ZxrawApp {
 
     fn palette_ui(&mut self, ctx: &egui::Context) {
         if let Some(mut pal) = self.palette.take() {
-            if let Some(cmd) = pal.show(ctx, &self.settings.keybindings) {
-                self.run(cmd, ctx);
-            } else if pal.open {
-                self.palette = Some(pal);
+            let mut jumps = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut push_jump = |label: String, path: PathBuf, icon: Icon| {
+                if seen.insert(path.clone()) {
+                    jumps.push(crate::palette::JumpTarget { label, path, icon });
+                }
+            };
+            push_jump("Home".into(), Self::home(), Icon::Home);
+            for pin in &self.settings.pins {
+                if !pin.file {
+                    let label = pin.label.clone().unwrap_or_else(|| {
+                        pin.path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| pin.path.display().to_string())
+                    });
+                    push_jump(label, pin.path.clone(), Icon::Pin);
+                }
+            }
+            for net in &self.settings.network_locations {
+                let label = net
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| net.path.display().to_string());
+                push_jump(label, net.path.clone(), Icon::Network);
+            }
+            for tab in &self.tabs {
+                push_jump(tab.left.title(), tab.left.path.clone(), Icon::Folder);
+                if let Some(r) = &tab.right {
+                    push_jump(r.title(), r.path.clone(), Icon::Folder);
+                }
+            }
+            match pal.show(ctx, &self.settings.keybindings, &jumps) {
+                Some(crate::palette::PaletteAction::Command(cmd)) => self.run(cmd, ctx),
+                Some(crate::palette::PaletteAction::Navigate(path)) => self.navigate(path),
+                None if pal.open => self.palette = Some(pal),
+                None => {}
             }
         }
     }

@@ -5,11 +5,13 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use egui::{RichText, Ui};
+use egui::{RichText, Sense, Ui, vec2};
 use forge_core::FileEntry;
 use forge_core::model::{EntryKind, MediaKind, format_size};
 use parking_lot::Mutex;
 
+use crate::icons;
+use crate::theme;
 use crate::views;
 
 const TEXT_EXTS: &[&str] = &[
@@ -71,27 +73,40 @@ fn read_text_head(p: &Path, max: usize) -> Result<String, String> {
 }
 
 pub fn info_grid(ui: &mut Ui, e: &FileEntry) {
+    let p = theme::palette(ui.ctx());
     egui::Grid::new("info")
         .num_columns(2)
-        .spacing([12.0, 4.0])
+        .spacing([12.0, 6.0])
         .striped(true)
         .show(ui, |ui| {
-            let row = |ui: &mut Ui, k: &str, v: String| {
-                ui.label(RichText::new(k).color(ui.visuals().weak_text_color()));
+            let row = |ui: &mut Ui, k: &str, v: String, mono: bool| {
+                ui.label(RichText::new(k).small().color(p.text_muted));
+                let rt = if mono {
+                    RichText::new(v).small().monospace().color(p.text)
+                } else {
+                    RichText::new(v).small().color(p.text)
+                };
                 // Wrap: a long folder path must not make the panel wider than it is.
-                ui.add(egui::Label::new(v).wrap());
+                ui.add(egui::Label::new(rt).wrap());
                 ui.end_row();
             };
-            row(ui, "Type", views::type_label(e));
+            row(ui, "Type", views::type_label(e), false);
             if e.kind == EntryKind::File {
                 row(
                     ui,
                     "Size",
                     format!("{} ({} bytes)", format_size(e.size), e.size),
+                    true,
                 );
             }
-            row(ui, "Modified", views::format_time(e.modified));
-            row(ui, "Created", views::format_time(e.created));
+            let modified = views::format_time(e.modified);
+            if !modified.is_empty() {
+                row(ui, "Modified", modified, true);
+            }
+            let created = views::format_time(e.created);
+            if !created.is_empty() {
+                row(ui, "Created", created, true);
+            }
             let mut attrs = Vec::new();
             if e.readonly {
                 attrs.push("read-only");
@@ -106,7 +121,7 @@ pub fn info_grid(ui: &mut Ui, e: &FileEntry) {
                 attrs.push("link / junction");
             }
             if !attrs.is_empty() {
-                row(ui, "Attributes", attrs.join(", "));
+                row(ui, "Attributes", attrs.join(", "), false);
             }
             row(
                 ui,
@@ -115,18 +130,24 @@ pub fn info_grid(ui: &mut Ui, e: &FileEntry) {
                     .parent()
                     .map(|p| p.display().to_string())
                     .unwrap_or_default(),
+                true,
             );
         });
 }
 
 pub fn header(ui: &mut Ui, e: &FileEntry) {
+    let p = theme::palette(ui.ctx());
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(views::icon_for(e))
-                .size(22.0)
-                .color(views::icon_color(e)),
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (ir, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+        icons::paint(
+            ui.painter(),
+            ir.center(),
+            18.0,
+            icons::for_entry(e),
+            icons::color_for_entry(ui.ctx(), e),
         );
-        ui.add(egui::Label::new(RichText::new(&e.name).strong().size(14.0)).wrap());
+        ui.add(egui::Label::new(RichText::new(&e.name).size(14.0).color(p.text)).wrap());
     });
 }
 
