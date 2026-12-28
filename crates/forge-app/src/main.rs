@@ -382,7 +382,7 @@ fn main() -> eframe::Result {
         )
     };
     let preferred_backend = startup::preferred_backend_by_default();
-    let mut result = run(preferred_backend);
+    let result = run(preferred_backend);
     if startup::retry_with_default_backends(
         preferred_backend.is_some(),
         app_args.borrow().is_none(),
@@ -390,10 +390,19 @@ fn main() -> eframe::Result {
     ) {
         if let Err(error) = &result {
             tracing::warn!(
-                "preferred graphics backend setup failed ({error}); retrying with the default graphics backends"
+                "preferred graphics backend setup failed ({error}); relaunching with the default graphics backends"
             );
         }
-        result = run(None);
+        drop(_instance_server);
+        drop(log_guard);
+        match startup::relaunch_with_default_backends() {
+            Ok(0) => return Ok(()),
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("could not relaunch with default graphics backends: {error}");
+                return result;
+            }
+        }
     }
     // "Restart now" after an update: the new copy starts once this window has closed, its
     // settings are saved and its single-instance pipe is gone, so it opens its own window.

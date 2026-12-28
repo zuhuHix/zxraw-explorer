@@ -202,11 +202,12 @@ fn orient_rgba(rgba: RgbaImage, o: u8) -> RgbaImage {
 }
 
 fn jpeg_exif_orientation(bytes: &[u8]) -> u8 {
-    let prefix = &bytes[..bytes.len().min(256 * 1024)];
+    // `read_from_container` walks JPEG marker segments and stops at SOS automatically, so
+    // passing the full buffer handles EXIF APP1 segments placed after large ICC/XMP headers.
     let mut reader = exif::Reader::new();
     reader.continue_on_error(true);
     let parsed = reader
-        .read_from_container(&mut Cursor::new(prefix))
+        .read_from_container(&mut Cursor::new(bytes))
         .or_else(|e| e.distill_partial_result(|_| {}))
         .ok();
     parsed
@@ -256,17 +257,38 @@ pub fn decode(
     let fmt = detect_format(&head, &ext_of(path));
     match fmt {
         ImageFormat::Jpeg => {
+            let cap = limits.max_alloc_bytes;
+            let already = head.len() as u64;
+            if already > cap {
+                return Err(DecodeError::Failed(
+                    "image exceeds the decode memory limit".into(),
+                ));
+            }
+            let max_rem = cap - already;
             if let Ok(md) = file.metadata() {
-                let remaining = (md.len() as usize).saturating_sub(head.len());
-                if remaining as u64 > limits.max_alloc_bytes {
+                let rem = md.len().saturating_sub(already);
+                if rem > max_rem {
                     return Err(DecodeError::Failed(
                         "image exceeds the decode memory limit".into(),
                     ));
                 }
-                head.reserve(remaining);
+                if let Ok(reserve) = usize::try_from(rem)
+                    && head.try_reserve(reserve).is_err()
+                {
+                    return Err(DecodeError::Failed(
+                        "image exceeds the decode memory limit".into(),
+                    ));
+                }
             }
-            file.read_to_end(&mut head)
+            (&mut file)
+                .take(max_rem.saturating_add(1))
+                .read_to_end(&mut head)
                 .map_err(|e| DecodeError::Failed(e.to_string()))?;
+            if head.len() as u64 > cap {
+                return Err(DecodeError::Failed(
+                    "image exceeds the decode memory limit".into(),
+                ));
+            }
             check(cancel)?;
             let o = jpeg_exif_orientation(&head);
             let (rgba, orig_w, orig_h) =

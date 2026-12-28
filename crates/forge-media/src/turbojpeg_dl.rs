@@ -252,6 +252,7 @@ mod linux {
     pub(crate) fn decode_scaled_rgba(
         jpeg: &[u8],
         target_long_edge: Option<u32>,
+        is_baseline: bool,
         limits: &DecodeLimits,
     ) -> Option<Result<(RgbaImage, u32, u32)>> {
         if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
@@ -286,7 +287,23 @@ mod linux {
                     limit: limits.max_input_pixels,
                 }));
             }
+            // Progressive/multi-scan JPEGs allocate full-resolution DCT coefficient buffers
+            // (~6 bytes/pixel across 3 components of i16) inside libjpeg before scaling.
+            if !is_baseline
+                && (orig_w as u64)
+                    .saturating_mul(orig_h as u64)
+                    .saturating_mul(6)
+                    > limits.max_alloc_bytes
+            {
+                return Some(Err(MediaError::TooLarge {
+                    width: orig_w,
+                    height: orig_h,
+                    limit: limits.max_input_pixels,
+                }));
+            }
             let (sw, sh) = pick_scaled_dims(&api.scaling_factors, orig_w, orig_h, target_long_edge);
+            let sw_i = c_int::try_from(sw).ok()?;
+            let sh_i = c_int::try_from(sh).ok()?;
             let out_bytes = (sw as u64).checked_mul(sh as u64)?.checked_mul(4)?;
             if out_bytes > limits.max_alloc_bytes || out_bytes > usize::MAX as u64 {
                 return Some(Err(MediaError::TooLarge {
@@ -302,9 +319,9 @@ mod linux {
                     jpeg.as_ptr(),
                     jpeg_len,
                     buf.as_mut_ptr(),
-                    sw as c_int,
+                    sw_i,
                     0,
-                    sh as c_int,
+                    sh_i,
                     TJPF_RGBA,
                     TJFLAG_FASTDCT | TJFLAG_FASTUPSAMPLE,
                 )
@@ -322,7 +339,9 @@ mod linux {
             max_input_pixels: 32_000_000,
             max_alloc_bytes: 256 * 1024 * 1024,
         };
-        decode_scaled_rgba(jpeg, None, &limits)?.ok().map(|(img, _, _)| img)
+        decode_scaled_rgba(jpeg, None, true, &limits)?
+            .ok()
+            .map(|(img, _, _)| img)
     }
 
     pub(crate) fn encode_rgba(rgba: &[u8], width: u32, height: u32, quality: u8) -> Option<Vec<u8>> {
@@ -385,15 +404,17 @@ pub(crate) fn available() -> bool {
 pub(crate) fn decode_scaled_rgba(
     jpeg: &[u8],
     target_long_edge: Option<u32>,
+    is_baseline: bool,
     limits: &DecodeLimits,
 ) -> Option<Result<(RgbaImage, u32, u32)>> {
-    linux::decode_scaled_rgba(jpeg, target_long_edge, limits)
+    linux::decode_scaled_rgba(jpeg, target_long_edge, is_baseline, limits)
 }
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn decode_scaled_rgba(
     _jpeg: &[u8],
     _target_long_edge: Option<u32>,
+    _is_baseline: bool,
     _limits: &DecodeLimits,
 ) -> Option<Result<(RgbaImage, u32, u32)>> {
     None
