@@ -420,22 +420,24 @@ impl Db {
         })
     }
 
-    /// Like [`Db::with_files_tx`], also returning `PRAGMA data_version` captured under the
-    /// same `self.conn` lock right after `tx.commit()` succeeds.
+    /// Like [`Db::with_files_tx`], also returning `(PRAGMA data_version, files_gen)` captured
+    /// under the same `self.conn` lock right after `tx.commit()` succeeds.
     pub(crate) fn with_files_tx_and_data_version<T>(
         &self,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
         should_bump: impl FnOnce(&T) -> bool,
-    ) -> Result<(T, i64)> {
+    ) -> Result<(T, i64, u64)> {
         self.with_conn(|c| {
             let tx = c.transaction()?;
             let out = f(&tx)?;
             tx.commit()?;
-            if should_bump(&out) {
-                self.files_gen.fetch_add(1, Ordering::Release);
-            }
+            let fgen = if should_bump(&out) {
+                self.files_gen.fetch_add(1, Ordering::AcqRel) + 1
+            } else {
+                self.files_gen.load(Ordering::Acquire)
+            };
             let dv: i64 = c.query_row("PRAGMA data_version", [], |r| r.get(0))?;
-            Ok((out, dv))
+            Ok((out, dv, fgen))
         })
     }
 
@@ -455,22 +457,24 @@ impl Db {
         f(&mut c, &idx)
     }
 
-    /// Populate `NameIndex` directly after a bulk empty-table insert only if `PRAGMA
-    /// data_version` still matches the value captured under `self.conn` at insert commit.
+    /// Populate `NameIndex` directly after a bulk empty-table insert only if both
+    /// `PRAGMA data_version` (external writers) and `files_gen` (same-connection writers)
+    /// still match the values captured under `self.conn` at insert commit.
     /// Otherwise marks `NameIndex` invalid so the next search rebuilds from SQLite.
     pub(crate) fn refresh_name_index_after_bulk(
         &self,
         expected_data_version: i64,
+        expected_files_gen: u64,
         buf: Vec<u8>,
         offsets: Vec<u32>,
         ids: Vec<i64>,
     ) -> Result<()> {
         let c = self.conn.lock();
         let data_version: i64 = c.query_row("PRAGMA data_version", [], |r| r.get(0))?;
-        let fgen = self.files_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let current_fgen = self.files_gen.load(Ordering::Acquire);
         let mut idx = self.name_index.lock();
-        if data_version == expected_data_version {
-            idx.populate_direct(data_version, fgen, buf, offsets, ids);
+        if data_version == expected_data_version && current_fgen == expected_files_gen {
+            idx.populate_direct(data_version, current_fgen, buf, offsets, ids);
         } else {
             idx.valid = false;
         }
