@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
+use chrono::Datelike;
+use egui::{Align, Align2, Color32, FontId, Layout, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use forge_core::dir_size::DirTotals;
 use forge_core::model::{EntryKind, MediaKind, format_size};
 use forge_core::{FileEntry, listing::SortKey};
@@ -16,7 +17,7 @@ use crate::commands::Cmd;
 use crate::folder_sizes::FolderSize;
 use crate::icons::{self, Icon};
 use crate::pane::{LoadState, Pane};
-use crate::settings::ViewMode;
+use crate::settings::{GridGroupBy, ViewMode};
 use crate::theme;
 use crate::viewer::cull::format_count;
 
@@ -97,7 +98,9 @@ const TEXT_EXTS: &[&str] = &[
     "txt", "md", "log", "rtf", "pdf", "doc", "docx", "odt", "ppt", "pptx", "epub",
 ];
 const SHEET_EXTS: &[&str] = &["xls", "xlsx", "xlsm", "ods", "csv", "tsv"];
-const EXECUTABLE_EXTS: &[&str] = &["exe", "msi", "dll", "com", "scr", "msix", "appx"];
+const EXECUTABLE_EXTS: &[&str] = &[
+    "exe", "msi", "dll", "com", "scr", "msix", "appx", "apk", "deb", "rpm", "appimage", "dmg",
+];
 const CONFIG_EXTS: &[&str] = &["ini", "cfg", "conf", "env", "properties", "lock"];
 /// Extension-less files that are documentation rather than unknown data.
 const TEXT_NAMES: &[&str] = &["LICENSE", "COPYING", "NOTICE", "README", "CHANGELOG", "AUTHORS"];
@@ -961,6 +964,7 @@ fn handle_focused_view_keys(
     pane: &mut Pane,
     view_id: egui::Id,
     columns: usize,
+    sectioned: Option<&SectionedGridLayout>,
     out: &mut Vec<ViewEvent>,
 ) {
     if !view_owns_focus(ui, view_id) {
@@ -1076,6 +1080,22 @@ fn handle_focused_view_keys(
     }
     if !modifiers.alt {
         for key in keys {
+            if let Some(layout) = sectioned
+                && matches!(
+                    key,
+                    egui::Key::ArrowDown
+                        | egui::Key::ArrowUp
+                        | egui::Key::ArrowLeft
+                        | egui::Key::ArrowRight
+                        | egui::Key::PageDown
+                        | egui::Key::PageUp
+                        | egui::Key::Home
+                        | egui::Key::End
+                )
+            {
+                move_sectioned_cursor(pane, layout, key, modifiers.shift, modifiers.command);
+                continue;
+            }
             match key {
                 egui::Key::ArrowDown => {
                     pane.move_cursor(columns as isize, modifiers.shift, modifiers.command)
@@ -1248,7 +1268,7 @@ pub(crate) fn handle_columns_keys(
     view_id: egui::Id,
     out: &mut Vec<ViewEvent>,
 ) {
-    handle_focused_view_keys(ui, pane, view_id, 1, out);
+    handle_focused_view_keys(ui, pane, view_id, 1, None, out);
 }
 
 pub(crate) fn truncated_galley(
@@ -1362,7 +1382,7 @@ pub fn details(
         ui.label(format!("Folder listing failed: {error}"));
     }
     if focused {
-        handle_focused_view_keys(ui, pane, id, 1, &mut out);
+        handle_focused_view_keys(ui, pane, id, 1, None, &mut out);
     }
 
     let header_width = width.max(columns.iter().map(|column| column.width).sum());
@@ -2104,6 +2124,7 @@ struct GroupBadge {
     count: usize,
 }
 
+#[derive(Clone)]
 struct GridItem {
     /// Entry rendered in this cell (a group's preferred representative when collapsed).
     vis: usize,
@@ -2325,46 +2346,125 @@ fn group_row_click(
     }
 }
 
-pub fn grid(
-    ui: &mut Ui,
-    pane: &mut Pane,
-    focused: bool,
-    id: egui::Id,
-    thumb_size: f32,
-    thumbs: &mut dyn ThumbProvider,
-) -> Vec<ViewEvent> {
-    let mut out = Vec::new();
-    // Nothing inside an archive can be read for grouping (yet).
-    let groupable: &[FileEntry] = if pane.in_archive() { &[] } else { &pane.entries };
-    pane.similar.tick(groupable, !pane.is_loading(), ui.ctx());
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let palette = theme::palette(ui.ctx());
+const THUMB_MIN: f32 = 64.0;
+const THUMB_MAX: f32 = 512.0;
+const SECTION_HEADER_H: f32 = 30.0;
+
+fn sort_key_label(key: SortKey) -> &'static str {
+    match key {
+        SortKey::Name => "Name",
+        SortKey::Modified => "Modified",
+        SortKey::Type => "Type",
+        SortKey::Size => "Size",
+        SortKey::Created => "Created",
+    }
+}
+
+fn grid_pill_button(palette: &theme::Palette, label: String, active: bool) -> egui::Button<'static> {
+    egui::Button::new(
+        egui::RichText::new(label)
+            .small()
+            .color(if active {
+                palette.accent_soft_text
+            } else {
+                palette.text_muted
+            }),
+    )
+    .fill(if active {
+        palette.accent_soft
+    } else {
+        Color32::TRANSPARENT
+    })
+    .stroke(if active {
+        Stroke::new(1.0, palette.accent.gamma_multiply(0.45))
+    } else {
+        Stroke::new(1.0, palette.card_border)
+    })
+    .corner_radius(egui::CornerRadius::same(6))
+    .min_size(vec2(0.0, 24.0))
+}
+
+fn grid_toolbar(ui: &mut Ui, pane: &mut Pane, id: egui::Id, thumb_size: &mut f32) {
+    let palette = theme::palette(ui.ctx());
+    let wide = ui.available_width() >= 580.0;
+
+    let draw_left = |ui: &mut Ui, pane: &mut Pane| {
+        // Sort selector pill + ascending/descending toggle.
+        let sort_btn = ui
+            .add(grid_pill_button(
+                &palette,
+                format!("Sort: {} \u{25BE}", sort_key_label(pane.sort.key)),
+                false,
+            ))
+            .on_hover_text("Change sort order");
+        crate::testhook::note_control_rect(ui, "grid-sort", sort_btn.rect);
+        egui::Popup::menu(&sort_btn).show(|ui| {
+            ui.set_min_width(140.0);
+            for key in [
+                SortKey::Name,
+                SortKey::Modified,
+                SortKey::Type,
+                SortKey::Size,
+                SortKey::Created,
+            ] {
+                let prefix = if pane.sort.key == key { "\u{2713} " } else { "   " };
+                if ui.button(format!("{prefix}{}", sort_key_label(key))).clicked() {
+                    pane.set_sort(key);
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui.checkbox(&mut pane.sort.dirs_first, "Folders first").changed() {
+                pane.resort();
+            }
+        });
+
+        let dir_glyph = if pane.sort.descending { "\u{2193}" } else { "\u{2191}" };
+        let dir_tip = if pane.sort.descending {
+            "Descending — click for ascending"
+        } else {
+            "Ascending — click for descending"
+        };
+        let dir_btn = ui
+            .add(
+                grid_pill_button(&palette, dir_glyph.to_string(), false)
+                    .min_size(vec2(24.0, 24.0)),
+            )
+            .on_hover_text(dir_tip);
+        if dir_btn.clicked() {
+            pane.sort.descending = !pane.sort.descending;
+            pane.resort();
+        }
+
+        // Organize / Group by section selector.
+        let group_active = pane.grid_group_by != GridGroupBy::None;
+        let group_btn = ui
+            .add(grid_pill_button(
+                &palette,
+                format!("Group: {} \u{25BE}", pane.grid_group_by.short_label()),
+                group_active,
+            ))
+            .on_hover_text("Organize thumbnails into sections");
+        crate::testhook::note_control_rect(ui, "grid-group-by", group_btn.rect);
+        egui::Popup::menu(&group_btn).show(|ui| {
+            ui.set_min_width(140.0);
+            for mode in GridGroupBy::ALL {
+                let prefix = if pane.grid_group_by == mode { "\u{2713} " } else { "   " };
+                if ui.button(format!("{prefix}{}", mode.label())).clicked() {
+                    pane.grid_group_by = mode;
+                    ui.close();
+                }
+            }
+        });
+
+        // Existing burst / similar photo stacking toggle.
         let active = pane.similar.enabled();
         let response = ui
-            .add(
-                egui::Button::new(
-                    egui::RichText::new("Group bursts & similar")
-                        .small()
-                        .color(if active {
-                            palette.accent_soft_text
-                        } else {
-                            palette.text_muted
-                        }),
-                )
-                .fill(if active {
-                    palette.accent_soft
-                } else {
-                    Color32::TRANSPARENT
-                })
-                .stroke(if active {
-                    Stroke::new(1.0, palette.accent.gamma_multiply(0.45))
-                } else {
-                    Stroke::new(1.0, palette.card_border)
-                })
-                .corner_radius(egui::CornerRadius::same(6))
-                .min_size(vec2(0.0, 24.0)),
-            )
+            .add(grid_pill_button(
+                &palette,
+                "Group bursts & similar".to_string(),
+                active,
+            ))
             .on_hover_text("Group images within 2 seconds or with a dHash distance of 6 or less");
         crate::testhook::note_control_rect(ui, "group-similar", response.rect);
         if response.clicked() {
@@ -2383,24 +2483,868 @@ pub fn grid(
                     .color(palette.text_muted),
             );
         }
-    });
+    };
+
+    let draw_size_controls = |ui: &mut Ui, thumb_size: &mut f32, rtl: bool| {
+        let draw_minus = |ui: &mut Ui, thumb_size: &mut f32| {
+            if ui
+                .add(
+                    grid_pill_button(&palette, "\u{2212}".to_string(), false)
+                        .min_size(vec2(24.0, 24.0)),
+                )
+                .on_hover_text("Smaller thumbnails")
+                .clicked()
+            {
+                *thumb_size = (*thumb_size / 1.2).clamp(THUMB_MIN, THUMB_MAX).round();
+            }
+        };
+        let draw_slider = |ui: &mut Ui, thumb_size: &mut f32| {
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = 88.0;
+                let resp = ui
+                    .push_id(id.with("thumb-slider"), |ui| {
+                        ui.add(
+                            egui::Slider::new(thumb_size, THUMB_MIN..=THUMB_MAX)
+                                .show_value(false)
+                                .step_by(8.0),
+                        )
+                    })
+                    .inner
+                    .on_hover_text("Thumbnail size (also Ctrl+scroll)");
+                crate::testhook::note_control_rect(ui, "thumb-size-slider", resp.rect);
+            });
+        };
+        let draw_plus = |ui: &mut Ui, thumb_size: &mut f32| {
+            if ui
+                .add(
+                    grid_pill_button(&palette, "+".to_string(), false)
+                        .min_size(vec2(24.0, 24.0)),
+                )
+                .on_hover_text("Larger thumbnails")
+                .clicked()
+            {
+                *thumb_size = (*thumb_size * 1.2).clamp(THUMB_MIN, THUMB_MAX).round();
+            }
+        };
+        let draw_readout = |ui: &mut Ui, thumb_size: f32| {
+            ui.label(
+                egui::RichText::new(format!("{}px", thumb_size.round() as u32))
+                    .small()
+                    .monospace()
+                    .color(palette.text_muted),
+            )
+            .on_hover_text("Thumbnail size (also Ctrl+scroll)");
+        };
+        if rtl {
+            draw_readout(ui, *thumb_size);
+            draw_plus(ui, thumb_size);
+            draw_slider(ui, thumb_size);
+            draw_minus(ui, thumb_size);
+        } else {
+            draw_minus(ui, thumb_size);
+            draw_slider(ui, thumb_size);
+            draw_plus(ui, thumb_size);
+            draw_readout(ui, *thumb_size);
+        }
+    };
+
+    if wide {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            draw_left(ui, pane);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                draw_size_controls(ui, thumb_size, true);
+            });
+        });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            draw_left(ui, pane);
+            draw_size_controls(ui, thumb_size, false);
+        });
+    }
+}
+
+struct GridSection {
+    key: String,
+    label: String,
+    items: Vec<GridItem>,
+}
+
+enum GridBand {
+    Header { section: usize },
+    Row { section: usize, start: usize, len: usize },
+}
+
+struct SectionedGridLayout {
+    sections: Vec<GridSection>,
+    bands: Vec<GridBand>,
+    /// Prefix sum of band heights (`bands.len() + 1` elements).
+    y_offsets: Vec<f32>,
+    total_height: f32,
+    /// Maps a `visible` index to `(band_index, col)` for scroll-to-cursor and arrow navigation.
+    band_of_vis: Vec<Option<(usize, usize)>>,
+    /// Every expanded item's `focus_vis` in visual order (for Shift-range selection).
+    visual_order: Vec<usize>,
+    /// Indices of `GridBand::Row` entries inside `bands`, in visual order.
+    row_bands: Vec<usize>,
+}
+
+fn grid_section_bucket(
+    entry: &FileEntry,
+    group_by: GridGroupBy,
+    today: chrono::NaiveDate,
+) -> (u8, String, String) {
+    match group_by {
+        GridGroupBy::None => (0, String::new(), String::new()),
+        GridGroupBy::Type => match entry.kind {
+            EntryKind::Dir => (0, "type:folder".into(), "Folders".into()),
+            EntryKind::Link => (1, "type:link".into(), "Links".into()),
+            EntryKind::File => match entry.media_kind() {
+                MediaKind::Image => (2, "type:image".into(), "Images".into()),
+                MediaKind::Raw => (3, "type:raw".into(), "RAW photos".into()),
+                MediaKind::Video => (4, "type:video".into(), "Videos".into()),
+                MediaKind::Audio => (5, "type:audio".into(), "Audio".into()),
+                MediaKind::Project => (9, "type:project".into(), "Projects".into()),
+                MediaKind::Archive => (10, "type:archive".into(), "Archives".into()),
+                MediaKind::Sidecar => (13, "type:sidecar".into(), "Sidecars".into()),
+                MediaKind::Document | MediaKind::Other => match plain_kind(&entry.name, &entry.ext)
+                {
+                    PlainKind::Text => (6, "type:document".into(), "Documents".into()),
+                    PlainKind::Sheet => (7, "type:sheet".into(), "Spreadsheets".into()),
+                    PlainKind::Code => (8, "type:code".into(), "Code".into()),
+                    PlainKind::Executable => (11, "type:app".into(), "Apps & installers".into()),
+                    PlainKind::Config => (12, "type:config".into(), "Config".into()),
+                    PlainKind::Other => (14, "type:other".into(), "Other files".into()),
+                },
+            },
+        },
+        GridGroupBy::Extension => match entry.kind {
+            EntryKind::Dir => (0, "ext:<dir>".into(), "Folders".into()),
+            EntryKind::Link => (1, "ext:<link>".into(), "Links".into()),
+            EntryKind::File if entry.ext.is_empty() => {
+                (3, "ext:<none>".into(), "No extension".into())
+            }
+            EntryKind::File => (
+                2,
+                format!("ext:{}", entry.ext),
+                format!("{} files", entry.ext.to_uppercase()),
+            ),
+        },
+        GridGroupBy::DateModified => match entry.modified {
+            Some(t) => {
+                let date = chrono::DateTime::<chrono::Local>::from(t).date_naive();
+                let days = today.signed_duration_since(date).num_days();
+                if days <= 0 {
+                    (0, "date:today".into(), "Today".into())
+                } else if days == 1 {
+                    (1, "date:yesterday".into(), "Yesterday".into())
+                } else if days <= 6 {
+                    (2, "date:week".into(), "This week".into())
+                } else if date.year() == today.year() && date.month() == today.month() {
+                    (3, "date:month".into(), "Earlier this month".into())
+                } else if date.year() == today.year() {
+                    (4, "date:year".into(), "Earlier this year".into())
+                } else {
+                    (5, "date:older".into(), "Older".into())
+                }
+            }
+            None => (6, "date:unknown".into(), "Unknown date".into()),
+        },
+    }
+}
+
+fn build_sectioned_grid(
+    pane: &Pane,
+    similar_layout: Option<&GroupLayout>,
+    group_by: GridGroupBy,
+    collapsed: &HashSet<String>,
+    per_row: usize,
+    cell_h: f32,
+    today: chrono::NaiveDate,
+) -> SectionedGridLayout {
+    let per_row = per_row.max(1);
+    let mut section_map: HashMap<(u8, String), usize> = HashMap::new();
+    let mut ordered_keys: Vec<(u8, String, usize)> = Vec::new();
+    let mut raw_sections: Vec<GridSection> = Vec::new();
+
+    let push_item = |item: GridItem,
+                     section_map: &mut HashMap<(u8, String), usize>,
+                     ordered_keys: &mut Vec<(u8, String, usize)>,
+                     raw_sections: &mut Vec<GridSection>| {
+        let Some(entry) = pane.entry_at(item.vis) else {
+            return;
+        };
+        let (rank, key, label) = grid_section_bucket(entry, group_by, today);
+        let map_key = (rank, key.clone());
+        let idx = if let Some(&idx) = section_map.get(&map_key) {
+            idx
+        } else {
+            let idx = raw_sections.len();
+            section_map.insert(map_key, idx);
+            ordered_keys.push((rank, key.clone(), idx));
+            raw_sections.push(GridSection {
+                key,
+                label,
+                items: Vec::new(),
+            });
+            idx
+        };
+        raw_sections[idx].items.push(item);
+    };
+
+    if let Some(layout) = similar_layout {
+        for item in &layout.items {
+            push_item(item.clone(), &mut section_map, &mut ordered_keys, &mut raw_sections);
+        }
+    } else {
+        for vis in 0..pane.visible.len() {
+            push_item(
+                GridItem::plain(vis),
+                &mut section_map,
+                &mut ordered_keys,
+                &mut raw_sections,
+            );
+        }
+    }
+
+    ordered_keys.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut slots: Vec<Option<GridSection>> = raw_sections.into_iter().map(Some).collect();
+    let sections: Vec<GridSection> = ordered_keys
+        .into_iter()
+        .filter_map(|(_, _, idx)| slots[idx].take())
+        .collect();
+
+    let mut bands = Vec::new();
+    let mut y_offsets = vec![0.0_f32];
+    let mut band_of_vis = vec![None; pane.visible.len()];
+    let mut visual_order = Vec::new();
+    let mut row_bands = Vec::new();
+    let mut y = 0.0_f32;
+
+    for (section_idx, section) in sections.iter().enumerate() {
+        let header_band = bands.len();
+        bands.push(GridBand::Header {
+            section: section_idx,
+        });
+        y += SECTION_HEADER_H;
+        y_offsets.push(y);
+
+        if collapsed.contains(&section.key) {
+            for item in &section.items {
+                if let Some(members) = &item.visible_members {
+                    for &vis in members {
+                        if vis < band_of_vis.len() {
+                            band_of_vis[vis] = Some((header_band, 0));
+                        }
+                    }
+                } else if item.vis < band_of_vis.len() {
+                    band_of_vis[item.vis] = Some((header_band, 0));
+                }
+            }
+            continue;
+        }
+
+        let mut start = 0;
+        while start < section.items.len() {
+            let len = (section.items.len() - start).min(per_row);
+            let row_band = bands.len();
+            row_bands.push(row_band);
+            bands.push(GridBand::Row {
+                section: section_idx,
+                start,
+                len,
+            });
+            for col in 0..len {
+                let item = &section.items[start + col];
+                visual_order.push(item.focus_vis);
+                if let Some(members) = &item.visible_members {
+                    for &vis in members {
+                        if vis < band_of_vis.len() {
+                            band_of_vis[vis] = Some((row_band, col));
+                        }
+                    }
+                } else if item.vis < band_of_vis.len() {
+                    band_of_vis[item.vis] = Some((row_band, col));
+                }
+            }
+            y += cell_h;
+            y_offsets.push(y);
+            start += len;
+        }
+    }
+
+    SectionedGridLayout {
+        sections,
+        bands,
+        y_offsets,
+        total_height: y,
+        band_of_vis,
+        visual_order,
+        row_bands,
+    }
+}
+
+fn select_visual_range(pane: &mut Pane, visual_order: &[usize], vis: usize, ctrl: bool) {
+    let anchor = pane.anchor.unwrap_or(vis);
+    let (Some(a), Some(b)) = (
+        visual_order.iter().position(|&v| v == anchor),
+        visual_order.iter().position(|&v| v == vis),
+    ) else {
+        pane.click(vis, ctrl, true);
+        return;
+    };
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    if !ctrl {
+        pane.selected.clear();
+    }
+    for &v in &visual_order[lo..=hi] {
+        if let Some(e) = pane.entry_at(v) {
+            pane.selected.insert(e.path.clone());
+        }
+    }
+    pane.cursor = Some(vis);
+}
+
+fn move_sectioned_cursor(
+    pane: &mut Pane,
+    layout: &SectionedGridLayout,
+    key: egui::Key,
+    shift: bool,
+    ctrl: bool,
+) {
+    if layout.row_bands.is_empty() {
+        return;
+    }
+    let item_at = |band_idx: usize, col: usize| -> Option<usize> {
+        let GridBand::Row {
+            section,
+            start,
+            len,
+        } = layout.bands[band_idx]
+        else {
+            return None;
+        };
+        let col = col.min(len.saturating_sub(1));
+        layout.sections[section]
+            .items
+            .get(start + col)
+            .map(|item| item.focus_vis)
+    };
+    let row_pos = |band_idx: usize| layout.row_bands.binary_search(&band_idx).ok();
+
+    let current = pane
+        .cursor
+        .and_then(|c| layout.band_of_vis.get(c).copied().flatten())
+        .and_then(|(band_idx, col)| row_pos(band_idx).map(|rp| (rp, col)));
+
+    let target = match key {
+        egui::Key::Home => item_at(layout.row_bands[0], 0),
+        egui::Key::End => {
+            let last_band = *layout.row_bands.last().unwrap();
+            let GridBand::Row { len, .. } = layout.bands[last_band] else {
+                return;
+            };
+            item_at(last_band, len.saturating_sub(1))
+        }
+        egui::Key::ArrowRight => match current {
+            Some((rp, col)) => {
+                let band_idx = layout.row_bands[rp];
+                let GridBand::Row { len, .. } = layout.bands[band_idx] else {
+                    return;
+                };
+                if col + 1 < len {
+                    item_at(band_idx, col + 1)
+                } else if rp + 1 < layout.row_bands.len() {
+                    item_at(layout.row_bands[rp + 1], 0)
+                } else {
+                    item_at(band_idx, col)
+                }
+            }
+            None => item_at(layout.row_bands[0], 0),
+        },
+        egui::Key::ArrowLeft => match current {
+            Some((rp, col)) => {
+                if col > 0 {
+                    item_at(layout.row_bands[rp], col - 1)
+                } else if rp > 0 {
+                    let prev_band = layout.row_bands[rp - 1];
+                    let GridBand::Row { len, .. } = layout.bands[prev_band] else {
+                        return;
+                    };
+                    item_at(prev_band, len.saturating_sub(1))
+                } else {
+                    item_at(layout.row_bands[0], 0)
+                }
+            }
+            None => item_at(layout.row_bands[0], 0),
+        },
+        egui::Key::ArrowDown => match current {
+            Some((rp, col)) => {
+                let next_rp = (rp + 1).min(layout.row_bands.len() - 1);
+                item_at(layout.row_bands[next_rp], col)
+            }
+            None => item_at(layout.row_bands[0], 0),
+        },
+        egui::Key::ArrowUp => match current {
+            Some((rp, col)) => {
+                let prev_rp = rp.saturating_sub(1);
+                item_at(layout.row_bands[prev_rp], col)
+            }
+            None => item_at(layout.row_bands[0], 0),
+        },
+        egui::Key::PageDown => match current {
+            Some((rp, col)) => {
+                let next_rp = (rp + 5).min(layout.row_bands.len() - 1);
+                item_at(layout.row_bands[next_rp], col)
+            }
+            None => item_at(layout.row_bands[0], 0),
+        },
+        egui::Key::PageUp => match current {
+            Some((rp, col)) => {
+                let prev_rp = rp.saturating_sub(5);
+                item_at(layout.row_bands[prev_rp], col)
+            }
+            None => item_at(layout.row_bands[0], 0),
+        },
+        _ => None,
+    };
+
+    if let Some(next_vis) = target {
+        if ctrl {
+            pane.cursor = Some(next_vis);
+        } else if shift {
+            select_visual_range(pane, &layout.visual_order, next_vis, false);
+        } else {
+            pane.click(next_vis, false, false);
+        }
+        pane.scroll_to_cursor = true;
+    }
+}
+
+fn intersecting_sectioned_cells(
+    layout: &SectionedGridLayout,
+    content_rect: Rect,
+    origin: egui::Pos2,
+    cell_w: f32,
+) -> Vec<(usize, usize, egui::Pos2)> {
+    if layout.bands.is_empty() || cell_w <= 0.0 {
+        return Vec::new();
+    }
+    let rel_top = (content_rect.top() - origin.y).max(0.0);
+    let rel_bottom = (content_rect.bottom() - origin.y).min(layout.total_height);
+    if rel_bottom <= rel_top {
+        return Vec::new();
+    }
+    let first = layout
+        .y_offsets
+        .partition_point(|&y| y <= rel_top)
+        .saturating_sub(1);
+    let last = layout
+        .y_offsets
+        .partition_point(|&y| y < rel_bottom)
+        .min(layout.bands.len());
+
+    let mut out = Vec::new();
+    for b in first..last {
+        let GridBand::Row {
+            section,
+            start,
+            len,
+        } = layout.bands[b]
+        else {
+            continue;
+        };
+        let row_top = origin.y + layout.y_offsets[b];
+        let row_bottom = origin.y + layout.y_offsets[b + 1];
+        if row_bottom <= content_rect.top() || row_top >= content_rect.bottom() {
+            continue;
+        }
+        for col in 0..len {
+            let x0 = origin.x + col as f32 * cell_w;
+            let x1 = x0 + cell_w;
+            if x1 > content_rect.left() && x0 < content_rect.right() {
+                let center = pos2((x0 + x1) * 0.5, (row_top + row_bottom) * 0.5);
+                out.push((section, start + col, center));
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_grid_tile(
+    ui: &mut Ui,
+    pane: &mut Pane,
+    focused: bool,
+    id: egui::Id,
+    item: &GridItem,
+    cell_w: f32,
+    cell_h: f32,
+    thumb_size: f32,
+    pad: f32,
+    thumbs: &mut dyn ThumbProvider,
+    visual_order: Option<&[usize]>,
+    out: &mut Vec<ViewEvent>,
+) {
+    let cover = match (&item.members, &item.visible_members) {
+        (Some(_), Some(members)) => Some(stack_cover(pane, &*thumbs, members, item.vis)),
+        _ => None,
+    };
+    let vis = cover.unwrap_or(item.vis);
+    let Some(&ei) = pane.visible.get(vis) else {
+        return;
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(cell_w, cell_h), Sense::click_and_drag());
+    crate::testhook::note_entry_rect(ui, &pane.entries[ei].path, rect);
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let entry = pane.entries[ei].clone();
+    let mut drop_hover = false;
+    if entry.kind != EntryKind::File {
+        drop_hover = handle_drop(&resp, &entry.path, out);
+    }
+    let selected = item
+        .members
+        .as_ref()
+        .map(|members| members.iter().all(|path| pane.selected.contains(path)))
+        .unwrap_or_else(|| pane.is_selected(&entry));
+    let p = ui.painter_at(rect);
+    let inner = rect.shrink(4.0);
+    // Clean card-less tiles: quiet hover tint and crisp accent selection ring.
+    let palette = theme::palette(ui.ctx());
+    if selected {
+        p.rect(
+            inner,
+            10.0,
+            palette.accent_soft,
+            Stroke::new(1.5, palette.accent),
+            egui::StrokeKind::Inside,
+        );
+    } else if resp.hovered() || drop_hover {
+        p.rect(
+            inner,
+            10.0,
+            palette.hover,
+            Stroke::new(1.0, palette.card_border),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let cursor_here = pane.cursor == Some(vis)
+        || item
+            .visible_members
+            .as_ref()
+            .is_some_and(|members| pane.cursor.is_some_and(|cursor| members.contains(&cursor)));
+    if focused && cursor_here {
+        let ring = if selected {
+            Stroke::new(1.0, theme::focus_ring(ui.ctx()).gamma_multiply(0.7))
+        } else {
+            Stroke::new(1.5, theme::focus_ring(ui.ctx()))
+        };
+        p.rect_stroke(inner.expand(1.5), 11.0, ring, egui::StrokeKind::Inside);
+    }
+    let img_rect = Rect::from_center_size(
+        pos2(rect.center().x, rect.top() + pad + thumb_size / 2.0),
+        Vec2::splat(thumb_size),
+    );
+    let mut drew = false;
+    let mut badge_rect = img_rect;
+    if entry.kind == EntryKind::File
+        && matches!(
+            entry.media_kind(),
+            MediaKind::Image | MediaKind::Raw | MediaKind::Video
+        )
+    {
+        if let Some(tex) = thumbs.thumb(ui, &entry, thumb_size.round() as u32) {
+            let sz = tex.size_vec2();
+            let scale = (thumb_size / sz.x).min(thumb_size / sz.y);
+            let r = Rect::from_center_size(img_rect.center(), sz * scale);
+            p.add(
+                egui::epaint::RectShape::filled(r, 6.0, Color32::WHITE).with_texture(
+                    tex.id(),
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                ),
+            );
+            badge_rect = r;
+            if entry.media_kind() == MediaKind::Video {
+                p.text(
+                    r.left_bottom() + vec2(4.0, -4.0),
+                    Align2::LEFT_BOTTOM,
+                    "▶",
+                    FontId::proportional(14.0),
+                    Color32::WHITE,
+                );
+            }
+            drew = true;
+        } else {
+            p.rect_filled(
+                img_rect.shrink(thumb_size * 0.1),
+                4.0,
+                ui.visuals().faint_bg_color,
+            );
+        }
+    }
+    if !drew {
+        let icon_size = (thumb_size * 0.42).clamp(24.0, 72.0);
+        icons::paint(
+            &p,
+            img_rect.center(),
+            icon_size,
+            icons::for_entry(&entry),
+            icons::color_for_entry(ui.ctx(), &entry),
+        );
+    }
+    let annotation = thumbs.annotation(&entry.path);
+    if let Some(a) = annotation {
+        draw_annotation(&p, badge_rect, a);
+    }
+    if entry.online_only {
+        let corner = badge_rect.right_bottom() - vec2(10.0, 10.0);
+        p.circle_filled(corner, 11.0, Color32::from_black_alpha(150));
+        draw_cloud_badge(&p, corner, 13.0, ONLINE_ONLY_COLOR);
+    }
+    let git = thumbs.git_badge(&entry.path, entry.kind == EntryKind::Dir);
+    if let Some(git) = git {
+        // Left of the cloud badge when both are shown.
+        let inset = if entry.online_only { 24.0 } else { 3.0 };
+        let at = pos2(badge_rect.right() - inset, badge_rect.bottom() - 10.0);
+        crate::git_status::paint_badge(&p, at, git);
+    }
+    let badge_clicked = if let Some(badge) = &item.badge {
+        let label = badge.count.to_string();
+        let badge_size = vec2((label.chars().count() as f32 * 8.0 + 14.0).max(28.0), 22.0);
+        let badge_rect = Rect::from_min_size(
+            pos2(img_rect.right() - badge_size.x - 3.0, img_rect.top() + 3.0),
+            badge_size,
+        );
+        p.rect_filled(badge_rect, 6.0, Color32::from_black_alpha(205));
+        p.text(
+            badge_rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(12.0),
+            Color32::WHITE,
+        );
+        let badge_response = ui.interact(
+            badge_rect,
+            id.with(("similar-stack-badge", &badge.key)),
+            Sense::click(),
+        );
+        let accessible_label = if item.members.is_some() {
+            format!("Expand group of {} photos", badge.count)
+        } else {
+            "Collapse group".to_string()
+        };
+        register_accessible_node(
+            &badge_response,
+            egui::accesskit::Role::Button,
+            &accessible_label,
+            None,
+            None,
+        );
+        if badge_response.hovered() {
+            badge_response
+                .clone()
+                .on_hover_text(if item.members.is_some() {
+                    "Click to expand this group"
+                } else {
+                    "Click to collapse this group"
+                });
+        }
+        if badge_response.clicked() {
+            pane.similar.toggle_expanded(&badge.key);
+            out.push(ViewEvent::Focus);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let text_rect = Rect::from_min_max(
+        pos2(rect.left() + 4.0, img_rect.bottom() + 4.0),
+        pos2(rect.right() - 4.0, rect.bottom() - 2.0),
+    );
+    let label_color = if selected {
+        ui.visuals().strong_text_color()
+    } else if git == Some(crate::git_status::GitBadge::Ignored) {
+        ui.visuals().weak_text_color()
+    } else {
+        ui.visuals().text_color()
+    };
+    let galley = ui.painter().layout(
+        entry.name.clone(),
+        FontId::proportional(11.5),
+        label_color,
+        text_rect.width(),
+    );
+    p.with_clip_rect(text_rect).galley(
+        pos2(
+            text_rect.center().x - galley.size().x / 2.0,
+            text_rect.top(),
+        ),
+        galley,
+        label_color,
+    );
+    let description = entry_accessibility_description(
+        &entry,
+        annotation,
+        known_folder_total(&entry, thumbs),
+    );
+    register_accessible_node(
+        &resp,
+        egui::accesskit::Role::GridCell,
+        &entry.name,
+        Some(&description),
+        Some(selected),
+    );
+    let should_follow_cursor = focused && pane.cursor == Some(vis);
+    let focused_id = ui.memory(|memory| memory.focused());
+    let cursor_owner = ui
+        .ctx()
+        .data(|data| data.get_temp::<egui::Id>(id.with("cursor-accessible-focus")));
+    if should_follow_cursor && (focused_id.is_none() || focused_id == cursor_owner) {
+        resp.request_focus();
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(id.with("accessible-focus"), resp.id);
+            data.insert_temp(id.with("cursor-accessible-focus"), resp.id);
+        });
+    }
+    remember_accessible_focus(ui, id, &resp);
+    remember_cursor_accessible_focus(ui, id, &resp);
+    let tip = if entry.online_only {
+        format!("{}\n{ONLINE_ONLY_HINT}", entry.name)
+    } else {
+        entry.name.clone()
+    };
+    let resp = resp.on_hover_text_at_pointer(tip);
+    if let Some(members) = &item.members {
+        if resp.drag_started() && draggable(pane) {
+            resp.dnd_set_drag_payload(DragPaths::from_pane(pane, members.clone()));
+        }
+        if !badge_clicked {
+            group_row_click(
+                &resp,
+                pane,
+                item.focus_vis,
+                cover.unwrap_or(item.activate_vis),
+                members,
+                out,
+            );
+        }
+    } else {
+        begin_drag(&resp, pane, &entry);
+        if !badge_clicked {
+            let modifiers = resp.ctx.input(|input| input.modifiers);
+            if let Some(order) = visual_order
+                && resp.clicked()
+                && modifiers.shift
+            {
+                resp.request_focus();
+                select_visual_range(pane, order, vis, modifiers.command || pane.sticky);
+                out.push(ViewEvent::Focus);
+            } else {
+                row_click(&resp, pane, vis, out);
+            }
+        }
+    }
+    if resp.clicked() || resp.secondary_clicked() {
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(id.with("accessible-focus"), resp.id);
+            data.insert_temp(id.with("cursor-accessible-focus"), resp.id);
+        });
+    }
+    remember_accessible_focus(ui, id, &resp);
+    remember_cursor_accessible_focus(ui, id, &resp);
+    let menu = menu_ctx(pane, Some(&entry));
+    resp.context_menu(|ui| menu_items(ui, CONTEXT_FILE, &menu, out));
+}
+
+pub fn grid(
+    ui: &mut Ui,
+    pane: &mut Pane,
+    focused: bool,
+    id: egui::Id,
+    thumb_size_mut: &mut f32,
+    thumbs: &mut dyn ThumbProvider,
+) -> Vec<ViewEvent> {
+    let mut out = Vec::new();
+    *thumb_size_mut = thumb_size_mut.clamp(THUMB_MIN, THUMB_MAX);
+    // Nothing inside an archive can be read for grouping (yet).
+    let groupable: &[FileEntry] = if pane.in_archive() { &[] } else { &pane.entries };
+    pane.similar.tick(groupable, !pane.is_loading(), ui.ctx());
+    grid_toolbar(ui, pane, id, thumb_size_mut);
     ui.add_space(4.0);
+
+    let thumb_size = *thumb_size_mut;
     let grid_items = cached_grid_items(ui, id, pane);
     let pad = 8.0;
     let label_h = 34.0;
     let cell = vec2(thumb_size + pad * 2.0, thumb_size + label_h + pad);
     let width = ui.available_width();
     let per_row = ((width / cell.x).floor() as usize).max(1);
-    if focused {
-        handle_focused_view_keys(ui, pane, id, per_row, &mut out);
-    }
-    // Stretch cells to fill the row exactly.
     let cell_w = width / per_row as f32;
+    pane_grid_columns_store(ui, id, per_row);
+
     let n = grid_items
         .as_ref()
         .map_or(pane.visible.len(), |layout| layout.items.len());
-    let rows = n.div_ceil(per_row);
-    pane_grid_columns_store(ui, id, per_row);
+
+    // Build / fetch cached sectioned layout when a Group-by mode is active.
+    let collapsed_id = id.with("grid-collapsed-sections");
+    let collapsed_rev_id = id.with("grid-collapsed-rev");
+    let sectioned: Option<Arc<SectionedGridLayout>> = if pane.grid_group_by != GridGroupBy::None
+        && n > 0
+    {
+        let collapse_rev = ui
+            .ctx()
+            .data(|d| d.get_temp::<u64>(collapsed_rev_id))
+            .unwrap_or(0);
+        let today = chrono::Local::now().date_naive();
+        type SecKey = (u64, u64, GridGroupBy, u64, usize, u32, chrono::NaiveDate);
+        let key: SecKey = (
+            pane.listing_rev(),
+            pane.similar.revision(),
+            pane.grid_group_by,
+            collapse_rev,
+            per_row,
+            cell.y.to_bits(),
+            today,
+        );
+        let cache_id = id.with("sectioned-grid-layout");
+        if let Some((cached, layout)) = ui
+            .ctx()
+            .data(|d| d.get_temp::<(SecKey, Arc<SectionedGridLayout>)>(cache_id))
+            && cached == key
+        {
+            Some(layout)
+        } else {
+            let collapsed = ui
+                .ctx()
+                .data(|d| d.get_temp::<HashSet<String>>(collapsed_id))
+                .unwrap_or_default();
+            let layout = Arc::new(build_sectioned_grid(
+                pane,
+                grid_items.as_deref(),
+                pane.grid_group_by,
+                &collapsed,
+                per_row,
+                cell.y,
+                today,
+            ));
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(cache_id, (key, layout.clone())));
+            Some(layout)
+        }
+    } else {
+        None
+    };
+
+    if focused {
+        handle_focused_view_keys(ui, pane, id, per_row, sectioned.as_deref(), &mut out);
+    }
 
     if n == 0 {
         let message = match &pane.load {
@@ -2421,22 +3365,31 @@ pub fn grid(
         .auto_shrink([false, false]);
     if pane.scroll_to_cursor {
         if let Some(c) = pane.cursor {
-            // The cell that shows the cursor's entry, looked up in the cached layout.
-            let cell_index = grid_items
-                .as_ref()
-                .and_then(|layout| layout.item_of_vis.get(c).copied())
-                .unwrap_or(c);
-            let row = cell_index / per_row;
             let off = ui
                 .ctx()
                 .data(|d| d.get_temp::<f32>(id.with("goff")))
                 .unwrap_or(0.0);
             let view_h = ui.available_height();
-            let top = row as f32 * cell.y;
+            let (top, item_h) = if let Some(layout) = &sectioned {
+                if let Some((band_idx, _)) = layout.band_of_vis.get(c).copied().flatten() {
+                    (
+                        layout.y_offsets[band_idx],
+                        layout.y_offsets[band_idx + 1] - layout.y_offsets[band_idx],
+                    )
+                } else {
+                    (0.0, cell.y)
+                }
+            } else {
+                let cell_index = grid_items
+                    .as_ref()
+                    .and_then(|layout| layout.item_of_vis.get(c).copied())
+                    .unwrap_or(c);
+                ((cell_index / per_row) as f32 * cell.y, cell.y)
+            };
             let target = if top < off {
                 top
-            } else if top + cell.y > off + view_h {
-                top + cell.y - view_h
+            } else if top + item_h > off + view_h {
+                top + item_h - view_h
             } else {
                 off
             };
@@ -2462,333 +3415,195 @@ pub fn grid(
         Sense::click_and_drag(),
     );
     crate::testhook::note_view_rect(ui, bg.rect);
-    let sa = scroll.show_rows(ui, cell.y, rows, |ui, range| {
-        for row in range {
-            ui.horizontal(|ui| {
-                for col in 0..per_row {
-                    let display_index = row * per_row + col;
-                    let plain_item;
-                    let item = if let Some(layout) = &grid_items {
-                        let Some(item) = layout.items.get(display_index) else {
-                            break;
-                        };
-                        item
-                    } else if display_index < pane.visible.len() {
-                        plain_item = GridItem::plain(display_index);
-                        &plain_item
-                    } else {
-                        break;
-                    };
-                    let cover = match (&item.members, &item.visible_members) {
-                        (Some(_), Some(members)) => {
-                            Some(stack_cover(pane, &*thumbs, members, item.vis))
-                        }
-                        _ => None,
-                    };
-                    let vis = cover.unwrap_or(item.vis);
-                    let Some(&ei) = pane.visible.get(vis) else {
-                        continue;
-                    };
-                    let (rect, resp) =
-                        ui.allocate_exact_size(vec2(cell_w, cell.y), Sense::click_and_drag());
-                    crate::testhook::note_entry_rect(ui, &pane.entries[ei].path, rect);
-                    if !ui.is_rect_visible(rect) {
-                        continue;
-                    }
-                    let entry = pane.entries[ei].clone();
-                    let mut drop_hover = false;
-                    if entry.kind != EntryKind::File {
-                        drop_hover = handle_drop(&resp, &entry.path, &mut out);
-                    }
-                    let selected = item
-                        .members
-                        .as_ref()
-                        .map(|members| members.iter().all(|path| pane.selected.contains(path)))
-                        .unwrap_or_else(|| pane.is_selected(&entry));
-                    let p = ui.painter_at(rect);
-                    let inner = rect.shrink(4.0);
-                    // Clean card-less tiles: quiet hover tint and crisp accent selection ring.
-                    let palette = theme::palette(ui.ctx());
-                    if selected {
-                        p.rect(
-                            inner,
-                            10.0,
-                            palette.accent_soft,
-                            Stroke::new(1.5, palette.accent),
-                            egui::StrokeKind::Inside,
-                        );
-                    } else if resp.hovered() || drop_hover {
-                        p.rect(
-                            inner,
-                            10.0,
-                            palette.hover,
-                            Stroke::new(1.0, palette.card_border),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                    let cursor_here = pane.cursor == Some(vis)
-                        || item.visible_members.as_ref().is_some_and(|members| {
-                            pane.cursor.is_some_and(|cursor| members.contains(&cursor))
-                        });
-                    if focused && cursor_here {
-                        let ring = if selected {
-                            Stroke::new(1.0, theme::focus_ring(ui.ctx()).gamma_multiply(0.7))
-                        } else {
-                            Stroke::new(1.5, theme::focus_ring(ui.ctx()))
-                        };
-                        p.rect_stroke(
-                            inner.expand(1.5),
-                            11.0,
-                            ring,
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                    let img_rect = Rect::from_center_size(
-                        pos2(rect.center().x, rect.top() + pad + thumb_size / 2.0),
-                        Vec2::splat(thumb_size),
-                    );
-                    let mut drew = false;
-                    let mut badge_rect = img_rect;
-                    if entry.kind == EntryKind::File
-                        && matches!(
-                            entry.media_kind(),
-                            MediaKind::Image | MediaKind::Raw | MediaKind::Video
-                        )
-                    {
-                        if let Some(tex) = thumbs.thumb(ui, &entry, thumb_size.round() as u32) {
-                            let sz = tex.size_vec2();
-                            let scale = (thumb_size / sz.x).min(thumb_size / sz.y);
-                            let r = Rect::from_center_size(img_rect.center(), sz * scale);
-                            p.add(
-                                egui::epaint::RectShape::filled(r, 6.0, Color32::WHITE)
-                                    .with_texture(
-                                        tex.id(),
-                                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                    ),
-                            );
-                            badge_rect = r;
-                            if entry.media_kind() == MediaKind::Video {
-                                p.text(
-                                    r.left_bottom() + vec2(4.0, -4.0),
-                                    Align2::LEFT_BOTTOM,
-                                    "▶",
-                                    FontId::proportional(14.0),
-                                    Color32::WHITE,
-                                );
-                            }
-                            drew = true;
-                        } else {
-                            p.rect_filled(
-                                img_rect.shrink(thumb_size * 0.1),
-                                4.0,
-                                ui.visuals().faint_bg_color,
-                            );
-                        }
-                    }
-                    if !drew {
-                        let icon_size = (thumb_size * 0.42).clamp(24.0, 72.0);
-                        icons::paint(
-                            &p,
-                            img_rect.center(),
-                            icon_size,
-                            icons::for_entry(&entry),
-                            icons::color_for_entry(ui.ctx(), &entry),
-                        );
-                    }
-                    let annotation = thumbs.annotation(&entry.path);
-                    if let Some(a) = annotation {
-                        draw_annotation(&p, badge_rect, a);
-                    }
-                    if entry.online_only {
-                        let corner = badge_rect.right_bottom() - vec2(10.0, 10.0);
-                        p.circle_filled(corner, 11.0, Color32::from_black_alpha(150));
-                        draw_cloud_badge(&p, corner, 13.0, ONLINE_ONLY_COLOR);
-                    }
-                    let git = thumbs.git_badge(&entry.path, entry.kind == EntryKind::Dir);
-                    if let Some(git) = git {
-                        // Left of the cloud badge when both are shown.
-                        let inset = if entry.online_only { 24.0 } else { 3.0 };
-                        let at = pos2(badge_rect.right() - inset, badge_rect.bottom() - 10.0);
-                        crate::git_status::paint_badge(&p, at, git);
-                    }
-                    let badge_clicked = if let Some(badge) = &item.badge {
-                        let label = badge.count.to_string();
-                        let badge_size =
-                            vec2((label.chars().count() as f32 * 8.0 + 14.0).max(28.0), 22.0);
-                        let badge_rect = Rect::from_min_size(
-                            pos2(img_rect.right() - badge_size.x - 3.0, img_rect.top() + 3.0),
-                            badge_size,
-                        );
-                        p.rect_filled(badge_rect, 6.0, Color32::from_black_alpha(205));
-                        p.text(
-                            badge_rect.center(),
-                            Align2::CENTER_CENTER,
-                            label,
-                            FontId::proportional(12.0),
-                            Color32::WHITE,
-                        );
-                        let badge_response = ui.interact(
-                            badge_rect,
-                            id.with(("similar-stack-badge", &badge.key)),
+
+    let mut toggle_section: Option<String> = None;
+    let sa = if let Some(layout) = &sectioned {
+        scroll.show_viewport(ui, |ui, viewport| {
+            let (content_rect, _) =
+                ui.allocate_exact_size(vec2(width, layout.total_height.max(1.0)), Sense::hover());
+            let origin = content_rect.min;
+            let first_band = layout
+                .y_offsets
+                .partition_point(|&y| y <= viewport.min.y)
+                .saturating_sub(1);
+            let last_band = layout
+                .y_offsets
+                .partition_point(|&y| y < viewport.max.y)
+                .min(layout.bands.len());
+            let collapsed = ui
+                .ctx()
+                .data(|d| d.get_temp::<HashSet<String>>(collapsed_id))
+                .unwrap_or_default();
+            let palette = theme::palette(ui.ctx());
+
+            for b in first_band..last_band {
+                let band_top = origin.y + layout.y_offsets[b];
+                let band_h = layout.y_offsets[b + 1] - layout.y_offsets[b];
+                let band_rect = Rect::from_min_size(pos2(origin.x, band_top), vec2(width, band_h));
+                match layout.bands[b] {
+                    GridBand::Header { section } => {
+                        let sec = &layout.sections[section];
+                        let is_collapsed = collapsed.contains(&sec.key);
+                        let header_rect = band_rect.shrink2(vec2(4.0, 2.0));
+                        let resp = ui.interact(
+                            header_rect,
+                            id.with(("grid-sec-header", &sec.key)),
                             Sense::click(),
                         );
-                        let accessible_label = if item.members.is_some() {
-                            format!("Expand group of {} photos", badge.count)
-                        } else {
-                            "Collapse group".to_string()
-                        };
-                        register_accessible_node(
-                            &badge_response,
-                            egui::accesskit::Role::Button,
-                            &accessible_label,
-                            None,
-                            None,
+                        let p = ui.painter();
+                        if resp.hovered() {
+                            p.rect_filled(header_rect, 6.0, palette.hover);
+                        }
+                        let chevron = if is_collapsed { "\u{25B8}" } else { "\u{25BE}" };
+                        let title_text = format!("{chevron}  {}", sec.label);
+                        let title_galley = p.layout_no_wrap(
+                            title_text,
+                            FontId::proportional(12.5),
+                            palette.text,
                         );
-                        if badge_response.hovered() {
-                            badge_response
-                                .clone()
-                                .on_hover_text(if item.members.is_some() {
-                                    "Click to expand this group"
-                                } else {
-                                    "Click to collapse this group"
-                                });
-                        }
-                        if badge_response.clicked() {
-                            pane.similar.toggle_expanded(&badge.key);
-                            out.push(ViewEvent::Focus);
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    let text_rect = Rect::from_min_max(
-                        pos2(rect.left() + 4.0, img_rect.bottom() + 4.0),
-                        pos2(rect.right() - 4.0, rect.bottom() - 2.0),
-                    );
-                    let label_color = if selected {
-                        ui.visuals().strong_text_color()
-                    } else if git == Some(crate::git_status::GitBadge::Ignored) {
-                        ui.visuals().weak_text_color()
-                    } else {
-                        ui.visuals().text_color()
-                    };
-                    let galley = ui.painter().layout(
-                        entry.name.clone(),
-                        FontId::proportional(11.5),
-                        label_color,
-                        text_rect.width(),
-                    );
-                    p.with_clip_rect(text_rect).galley(
-                        pos2(
-                            text_rect.center().x - galley.size().x / 2.0,
-                            text_rect.top(),
-                        ),
-                        galley,
-                        label_color,
-                    );
-                    let description = entry_accessibility_description(
-                        &entry,
-                        annotation,
-                        known_folder_total(&entry, thumbs),
-                    );
-                    register_accessible_node(
-                        &resp,
-                        egui::accesskit::Role::GridCell,
-                        &entry.name,
-                        Some(&description),
-                        Some(selected),
-                    );
-                    let should_follow_cursor = focused && pane.cursor == Some(vis);
-                    let focused_id = ui.memory(|memory| memory.focused());
-                    let cursor_owner = ui
-                        .ctx()
-                        .data(|data| data.get_temp::<egui::Id>(id.with("cursor-accessible-focus")));
-                    if should_follow_cursor && (focused_id.is_none() || focused_id == cursor_owner)
-                    {
-                        resp.request_focus();
-                        ui.ctx().data_mut(|data| {
-                            data.insert_temp(id.with("accessible-focus"), resp.id);
-                            data.insert_temp(id.with("cursor-accessible-focus"), resp.id);
-                        });
-                    }
-                    remember_accessible_focus(ui, id, &resp);
-                    remember_cursor_accessible_focus(ui, id, &resp);
-                    let tip = if entry.online_only {
-                        format!("{}\n{ONLINE_ONLY_HINT}", entry.name)
-                    } else {
-                        entry.name.clone()
-                    };
-                    let resp = resp.on_hover_text_at_pointer(tip);
-                    if let Some(members) = &item.members {
-                        if resp.drag_started() && draggable(pane) {
-                            resp.dnd_set_drag_payload(DragPaths::from_pane(pane, members.clone()));
-                        }
-                        if !badge_clicked {
-                            group_row_click(
-                                &resp,
-                                pane,
-                                item.focus_vis,
-                                cover.unwrap_or(item.activate_vis),
-                                members,
-                                &mut out,
+                        let title_pos = pos2(
+                            header_rect.left() + 8.0,
+                            header_rect.center().y - title_galley.size().y * 0.5,
+                        );
+                        let title_right = title_pos.x + title_galley.size().x;
+                        p.galley(title_pos, title_galley, palette.text);
+
+                        let count_galley = p.layout_no_wrap(
+                            format!("({})", sec.items.len()),
+                            FontId::proportional(11.5),
+                            palette.text_muted,
+                        );
+                        let count_pos = pos2(
+                            title_right + 6.0,
+                            header_rect.center().y - count_galley.size().y * 0.5,
+                        );
+                        let line_start = count_pos.x + count_galley.size().x + 10.0;
+                        p.galley(count_pos, count_galley, palette.text_muted);
+
+                        if line_start < header_rect.right() - 8.0 {
+                            let cy = header_rect.center().y;
+                            p.line_segment(
+                                [pos2(line_start, cy), pos2(header_rect.right() - 8.0, cy)],
+                                Stroke::new(1.0, palette.card_border),
                             );
                         }
-                    } else {
-                        begin_drag(&resp, pane, &entry);
-                        if !badge_clicked {
-                            row_click(&resp, pane, vis, &mut out);
+                        if resp.clicked() {
+                            toggle_section = Some(sec.key.clone());
                         }
                     }
-                    if resp.clicked() || resp.secondary_clicked() {
-                        ui.ctx().data_mut(|data| {
-                            data.insert_temp(id.with("accessible-focus"), resp.id);
-                            data.insert_temp(id.with("cursor-accessible-focus"), resp.id);
-                        });
+                    GridBand::Row {
+                        section,
+                        start,
+                        len,
+                    } => {
+                        let items = &layout.sections[section].items[start..start + len];
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(band_rect)
+                                .layout(Layout::left_to_right(Align::Min)),
+                            |ui| {
+                                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                                for item in items {
+                                    draw_grid_tile(
+                                        ui,
+                                        pane,
+                                        focused,
+                                        id,
+                                        item,
+                                        cell_w,
+                                        cell.y,
+                                        thumb_size,
+                                        pad,
+                                        thumbs,
+                                        Some(&layout.visual_order),
+                                        &mut out,
+                                    );
+                                }
+                            },
+                        );
                     }
-                    remember_accessible_focus(ui, id, &resp);
-                    remember_cursor_accessible_focus(ui, id, &resp);
-                    let menu = menu_ctx(pane, Some(&entry));
-                    resp.context_menu(|ui| menu_items(ui, CONTEXT_FILE, &menu, &mut out));
                 }
-            });
-        }
-    });
+            }
+        })
+    } else {
+        let rows = n.div_ceil(per_row);
+        scroll.show_rows(ui, cell.y, rows, |ui, range| {
+            for row in range {
+                ui.horizontal(|ui| {
+                    for col in 0..per_row {
+                        let display_index = row * per_row + col;
+                        let plain_item;
+                        let item = if let Some(layout) = &grid_items {
+                            let Some(item) = layout.items.get(display_index) else {
+                                break;
+                            };
+                            item
+                        } else if display_index < pane.visible.len() {
+                            plain_item = GridItem::plain(display_index);
+                            &plain_item
+                        } else {
+                            break;
+                        };
+                        draw_grid_tile(
+                            ui,
+                            pane,
+                            focused,
+                            id,
+                            item,
+                            cell_w,
+                            cell.y,
+                            thumb_size,
+                            pad,
+                            thumbs,
+                            None,
+                            &mut out,
+                        );
+                    }
+                });
+            }
+        })
+    };
     ui.spacing_mut().item_spacing = prev_spacing;
     ui.ctx()
         .data_mut(|d| d.insert_temp(id.with("goff"), sa.state.offset.y));
+
+    if let Some(key) = toggle_section {
+        ui.ctx().data_mut(|d| {
+            let mut set = d.get_temp::<HashSet<String>>(collapsed_id).unwrap_or_default();
+            if !set.remove(&key) {
+                set.insert(key);
+            }
+            d.insert_temp(collapsed_id, set);
+            let rev = d.get_temp::<u64>(collapsed_rev_id).unwrap_or(0);
+            d.insert_temp(collapsed_rev_id, rev.wrapping_add(1));
+        });
+    }
+
+    // Ctrl+Scroll (and trackpad pinch) smoothly resizes thumbnails while hovering the grid.
+    if ui.rect_contains_pointer(sa.inner_rect) {
+        let zoom = ui.input(|i| i.zoom_delta());
+        if (zoom - 1.0).abs() > 1e-4 {
+            *thumb_size_mut = (*thumb_size_mut * zoom).clamp(THUMB_MIN, THUMB_MAX);
+        }
+    }
 
     if let Some((drag, pointer, stopped)) =
         prepare_marquee(ui, &bg, id, pane, sa.state.offset.y, &mut out)
     {
         let content_rect = marquee_content_rect(&drag, pointer, sa.state.offset.y);
-        let intersections =
-            intersecting_grid_cells(content_rect, sa.inner_rect.min, cell_w, cell.y, per_row, n);
         let pointer_content = pos2(pointer.x, pointer.y + sa.state.offset.y);
-        let last_cell = intersections.iter().min_by(|&&a, &&b| {
-            let center = |index: usize| {
-                pos2(
-                    sa.inner_rect.left() + (index % per_row) as f32 * cell_w + cell_w / 2.0,
-                    sa.inner_rect.top() + (index / per_row) as f32 * cell.y + cell.y / 2.0,
-                )
-            };
-            center(a)
-                .distance_sq(pointer_content)
-                .total_cmp(&center(b).distance_sq(pointer_content))
-        });
-        let last_touched = last_cell.and_then(|&cell_index| {
-            grid_items
-                .as_ref()
-                .and_then(|layout| layout.items.get(cell_index))
-                .map_or(Some(cell_index), |item| Some(item.focus_vis))
-        });
         let mut touched = HashSet::new();
-        for cell_index in intersections {
-            if let Some(item) = grid_items
-                .as_ref()
-                .and_then(|layout| layout.items.get(cell_index))
-            {
+        let last_touched = if let Some(layout) = &sectioned {
+            let hits = intersecting_sectioned_cells(layout, content_rect, sa.inner_rect.min, cell_w);
+            let closest = hits
+                .iter()
+                .min_by(|a, b| {
+                    a.2.distance_sq(pointer_content)
+                        .total_cmp(&b.2.distance_sq(pointer_content))
+                })
+                .map(|&(sec, idx, _)| layout.sections[sec].items[idx].focus_vis);
+            for (sec, idx, _) in hits {
+                let item = &layout.sections[sec].items[idx];
                 if let Some(members) = &item.visible_members {
                     touched.extend(
                         members
@@ -2798,10 +3613,46 @@ pub fn grid(
                 } else if let Some(entry) = pane.entry_at(item.vis) {
                     touched.insert(entry.path.clone());
                 }
-            } else if let Some(entry) = pane.entry_at(cell_index) {
-                touched.insert(entry.path.clone());
             }
-        }
+            closest
+        } else {
+            let intersections =
+                intersecting_grid_cells(content_rect, sa.inner_rect.min, cell_w, cell.y, per_row, n);
+            let last_cell = intersections.iter().min_by(|&&a, &&b| {
+                let center = |index: usize| {
+                    pos2(
+                        sa.inner_rect.left() + (index % per_row) as f32 * cell_w + cell_w / 2.0,
+                        sa.inner_rect.top() + (index / per_row) as f32 * cell.y + cell.y / 2.0,
+                    )
+                };
+                center(a)
+                    .distance_sq(pointer_content)
+                    .total_cmp(&center(b).distance_sq(pointer_content))
+            });
+            let closest = last_cell.and_then(|&cell_index| {
+                grid_items
+                    .as_ref()
+                    .and_then(|layout| layout.items.get(cell_index))
+                    .map_or(Some(cell_index), |item| Some(item.focus_vis))
+            });
+            for cell_index in intersections {
+                if let Some(item) = grid_items
+                    .as_ref()
+                    .and_then(|layout| layout.items.get(cell_index))
+                {
+                    if let Some(members) = &item.visible_members {
+                        touched.extend(members.iter().filter_map(|&vis| {
+                            pane.entry_at(vis).map(|entry| entry.path.clone())
+                        }));
+                    } else if let Some(entry) = pane.entry_at(item.vis) {
+                        touched.insert(entry.path.clone());
+                    }
+                } else if let Some(entry) = pane.entry_at(cell_index) {
+                    touched.insert(entry.path.clone());
+                }
+            }
+            closest
+        };
         finish_marquee(
             ui,
             id,
@@ -3136,13 +3987,14 @@ mod accessibility_tests {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0))),
             ..Default::default()
         };
+        let mut thumb_size = 80.0;
         let mut output = context.run_ui(input, |ui| {
             grid(
                 ui,
                 &mut pane,
                 true,
                 egui::Id::new("similar-stack-a11y-test"),
-                80.0,
+                &mut thumb_size,
                 &mut thumbs,
             );
         });
@@ -3175,7 +4027,7 @@ mod accessibility_tests {
                     &mut pane,
                     true,
                     egui::Id::new("similar-stack-a11y-test"),
-                    80.0,
+                    &mut thumb_size,
                     &mut thumbs,
                 );
             },
@@ -3506,5 +4358,196 @@ mod folder_size_tests {
         assert!(with_total.contains(&format!("Size: {}", format_size(TOTALS.bytes))));
         let without = entry_accessibility_description(&folder, None, None);
         assert!(!without.contains("Size:"));
+    }
+}
+
+#[cfg(test)]
+mod sectioned_grid_tests {
+    use std::collections::HashSet;
+    use std::path::Path;
+    use std::time::SystemTime;
+
+    use chrono::{Local, NaiveDate, TimeZone};
+    use egui::{Key, Rect, pos2};
+    use forge_core::listing::SortSpec;
+    use forge_core::{FileEntry, model::EntryKind};
+
+    use super::{
+        GridBand, SECTION_HEADER_H, build_sectioned_grid, intersecting_sectioned_cells,
+        move_sectioned_cursor,
+    };
+    use crate::{
+        pane::Pane,
+        settings::{GridGroupBy, ViewMode},
+    };
+
+    fn entry(dir: &Path, name: &str, kind: EntryKind, ext: &str, modified: Option<SystemTime>) -> FileEntry {
+        FileEntry {
+            path: dir.join(name),
+            name: name.into(),
+            kind,
+            size: 100,
+            modified,
+            created: None,
+            hidden: false,
+            readonly: false,
+            system: false,
+            online_only: false,
+            ext: ext.into(),
+        }
+    }
+
+    fn local_noon(y: i32, m: u32, d: u32) -> SystemTime {
+        let naive = NaiveDate::from_ymd_opt(y, m, d)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap();
+        let dt = Local.from_local_datetime(&naive).earliest().unwrap();
+        SystemTime::from(dt)
+    }
+
+    #[test]
+    fn group_by_type_organizes_entries_into_ordered_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pane = Pane::new(dir.path().to_path_buf(), SortSpec::default(), ViewMode::Grid);
+        pane.entries = vec![
+            entry(dir.path(), "app.apk", EntryKind::File, "apk", None),
+            entry(dir.path(), "budget.xlsx", EntryKind::File, "xlsx", None),
+            entry(dir.path(), "index.html", EntryKind::File, "html", None),
+            entry(dir.path(), "pack.zip", EntryKind::File, "zip", None),
+            entry(dir.path(), "photo.jpg", EntryKind::File, "jpg", None),
+            entry(dir.path(), "report.pdf", EntryKind::File, "pdf", None),
+            entry(dir.path(), "Videos", EntryKind::Dir, "", None),
+        ];
+        pane.rebuild_visible();
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+        let layout = build_sectioned_grid(
+            &pane,
+            None,
+            GridGroupBy::Type,
+            &HashSet::new(),
+            3,
+            120.0,
+            today,
+        );
+        let labels: Vec<&str> = layout.sections.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Folders",
+                "Images",
+                "Documents",
+                "Spreadsheets",
+                "Code",
+                "Archives",
+                "Apps & installers",
+            ]
+        );
+    }
+
+    #[test]
+    fn group_by_extension_and_date_bucket_accurately() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pane = Pane::new(dir.path().to_path_buf(), SortSpec::default(), ViewMode::Grid);
+        let today = NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+        pane.entries = vec![
+            entry(dir.path(), "Docs", EntryKind::Dir, "", Some(local_noon(2026, 12, 28))),
+            entry(dir.path(), "a.pdf", EntryKind::File, "pdf", Some(local_noon(2026, 12, 28))),
+            entry(dir.path(), "b.pdf", EntryKind::File, "pdf", Some(local_noon(2026, 12, 27))),
+            entry(dir.path(), "c.jpg", EntryKind::File, "jpg", Some(local_noon(2026, 12, 23))),
+            entry(dir.path(), "d.txt", EntryKind::File, "txt", Some(local_noon(2025, 6, 1))),
+            entry(dir.path(), "plain", EntryKind::File, "", None),
+        ];
+        pane.rebuild_visible();
+
+        let by_ext = build_sectioned_grid(
+            &pane,
+            None,
+            GridGroupBy::Extension,
+            &HashSet::new(),
+            4,
+            100.0,
+            today,
+        );
+        let ext_labels: Vec<(&str, usize)> = by_ext
+            .sections
+            .iter()
+            .map(|s| (s.label.as_str(), s.items.len()))
+            .collect();
+        assert_eq!(
+            ext_labels,
+            vec![
+                ("Folders", 1),
+                ("JPG files", 1),
+                ("PDF files", 2),
+                ("TXT files", 1),
+                ("No extension", 1),
+            ]
+        );
+
+        let by_date = build_sectioned_grid(
+            &pane,
+            None,
+            GridGroupBy::DateModified,
+            &HashSet::new(),
+            4,
+            100.0,
+            today,
+        );
+        let date_labels: Vec<&str> = by_date.sections.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(
+            date_labels,
+            vec!["Today", "Yesterday", "This week", "Older", "Unknown date"]
+        );
+    }
+
+    #[test]
+    fn collapsed_sections_omit_item_rows_and_arrow_keys_step_across_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pane = Pane::new(dir.path().to_path_buf(), SortSpec::default(), ViewMode::Grid);
+        pane.entries = vec![
+            entry(dir.path(), "f1", EntryKind::Dir, "", None),
+            entry(dir.path(), "f2", EntryKind::Dir, "", None),
+            entry(dir.path(), "img1.jpg", EntryKind::File, "jpg", None),
+            entry(dir.path(), "img2.jpg", EntryKind::File, "jpg", None),
+            entry(dir.path(), "doc1.pdf", EntryKind::File, "pdf", None),
+        ];
+        pane.rebuild_visible();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+
+        // Collapse Images section -> only Folders and Documents rows remain.
+        let collapsed = HashSet::from(["type:image".to_string()]);
+        let layout = build_sectioned_grid(
+            &pane,
+            None,
+            GridGroupBy::Type,
+            &collapsed,
+            2,
+            100.0,
+            today,
+        );
+        assert_eq!(layout.row_bands.len(), 2);
+        assert!(matches!(layout.bands[1], GridBand::Row { section: 0, start: 0, len: 2 }));
+
+        // Keyboard navigation skips collapsed section cleanly: f1 -> f2 -> doc1.pdf.
+        pane.click(0, false, false);
+        move_sectioned_cursor(&mut pane, &layout, Key::ArrowRight, false, false);
+        assert_eq!(pane.cursor, Some(1));
+        move_sectioned_cursor(&mut pane, &layout, Key::ArrowRight, false, false);
+        assert_eq!(pane.cursor, Some(4));
+        move_sectioned_cursor(&mut pane, &layout, Key::ArrowUp, false, false);
+        assert_eq!(pane.cursor, Some(0));
+
+        // Marquee rect over the Documents row hits doc1.pdf only.
+        let doc_row_top = SECTION_HEADER_H + 100.0 + SECTION_HEADER_H + SECTION_HEADER_H;
+        let hits = intersecting_sectioned_cells(
+            &layout,
+            Rect::from_min_max(pos2(10.0, doc_row_top + 10.0), pos2(50.0, doc_row_top + 50.0)),
+            pos2(0.0, 0.0),
+            100.0,
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(layout.sections[hits[0].0].items[hits[0].1].vis, 4);
     }
 }

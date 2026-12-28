@@ -20,7 +20,7 @@ use forge_jobs::CancelToken;
 use crate::archive_ui::{ArchiveListing, ArchiveView};
 use crate::folder_sizes::{FolderSize, FolderSizes};
 use crate::selection::{Selection, removal_successors};
-use crate::settings::ViewMode;
+use crate::settings::{GridGroupBy, ViewMode};
 
 /// Folder totals are written into the listing at most this often while more keep arriving:
 /// each write re-sorts a listing sorted by size and walks the entries once.
@@ -265,6 +265,8 @@ pub struct Pane {
     tree_view: ViewMode,
     pub sort: SortSpec,
     pub view: ViewMode,
+    /// Section grouping used in Thumbnail (Grid) view.
+    pub grid_group_by: GridGroupBy,
     pub filter_text: String,
     filter_query: Option<Query>,
     pub filter_error: Option<String>,
@@ -369,6 +371,7 @@ impl Pane {
             staged: None,
             sort,
             view,
+            grid_group_by: GridGroupBy::None,
             filter_text: String::new(),
             filter_query: None,
             filter_error: None,

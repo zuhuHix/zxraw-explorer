@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use egui::{Key, RichText, Ui};
+use egui::{Align, CornerRadius, Frame, Key, Layout, Margin, RichText, Stroke, Ui};
 use forge_core::model::format_size;
 use forge_win::recycle::{RestoreOutcome, TrashEntry, TrashSummary};
 use parking_lot::Mutex;
@@ -651,40 +651,48 @@ pub fn window(app: &mut ZxrawApp, ctx: &egui::Context) {
             let summary = app.sidebar.trash.summary();
             (summary.count, summary.total_bytes)
         };
+        let enter = ctx.input(|i| i.key_pressed(Key::Enter));
         let esc = ctx.input(|i| i.key_pressed(Key::Escape));
-        let mut confirm = false;
-        let mut cancel = false;
-        let resp = egui::Modal::new(egui::Id::new("trash-empty-confirm")).show(ctx, |ui| {
-            ui.set_width(400.0);
-            ui.heading("Empty Trash?");
-            ui.add_space(6.0);
-            ui.label(format!(
-                "Permanently delete {count} {} ({})? This cannot be undone.",
-                if count == 1 { "item" } else { "items" },
-                format_size(bytes)
-            ));
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        !busy,
-                        egui::Button::new(
-                            RichText::new("Empty Trash").color(ui.visuals().error_fg_color),
-                        ),
-                    )
-                    .clicked()
-                {
-                    confirm = true;
-                }
-                if ui.button("Cancel").clicked() || esc {
-                    cancel = true;
-                }
+        let pal = theme::palette(ctx);
+        let mut outcome = crate::modal::Outcome::None;
+        let resp = egui::Modal::new(egui::Id::new("trash-empty-confirm"))
+            .frame(
+                Frame::new()
+                    .fill(pal.raised)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(16))
+                    .shadow(ctx.global_style().visuals.window_shadow),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.heading("Empty Trash?");
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Permanently delete {count} {} ({})? This cannot be undone.",
+                        if count == 1 { "item" } else { "items" },
+                        format_size(bytes)
+                    ))
+                    .color(pal.text),
+                );
+                ui.add_space(16.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let confirm_resp = ui.add_enabled(!busy, theme::danger_button("Empty Trash"));
+                    let cancel_resp = ui.add(theme::secondary_button(ctx, "Cancel"));
+                    outcome = crate::modal::confirm_dialog_buttons(
+                        ui,
+                        &confirm_resp,
+                        &cancel_resp,
+                        enter && !busy,
+                        esc,
+                    );
+                });
             });
-        });
-        if confirm && !app.sidebar.trash.busy {
+        if matches!(outcome, crate::modal::Outcome::Accept) && !app.sidebar.trash.busy {
             app.sidebar.trash.confirm_empty = false;
             app.sidebar.trash.start_empty();
-        } else if cancel || resp.should_close() {
+        } else if matches!(outcome, crate::modal::Outcome::Cancel) || resp.should_close() {
             app.sidebar.trash.confirm_empty = false;
         }
     }
@@ -692,40 +700,48 @@ pub fn window(app: &mut ZxrawApp, ctx: &egui::Context) {
     // Explicit confirmation modal for deleting one item permanently.
     if let Some(entry) = app.sidebar.trash.confirm_delete.clone() {
         let busy = app.sidebar.trash.busy;
+        let enter = ctx.input(|i| i.key_pressed(Key::Enter));
         let esc = ctx.input(|i| i.key_pressed(Key::Escape));
-        let mut confirm = false;
-        let mut cancel = false;
-        let resp = egui::Modal::new(egui::Id::new("trash-delete-one-confirm")).show(ctx, |ui| {
-            ui.set_width(400.0);
-            ui.heading("Delete permanently?");
-            ui.add_space(6.0);
-            ui.label(format!(
-                "Permanently delete \"{}\"? This cannot be undone.",
-                entry.name
-            ));
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        !busy,
-                        egui::Button::new(
-                            RichText::new("Delete permanently")
-                                .color(ui.visuals().error_fg_color),
-                        ),
-                    )
-                    .clicked()
-                {
-                    confirm = true;
-                }
-                if ui.button("Cancel").clicked() || esc {
-                    cancel = true;
-                }
+        let pal = theme::palette(ctx);
+        let mut outcome = crate::modal::Outcome::None;
+        let resp = egui::Modal::new(egui::Id::new("trash-delete-one-confirm"))
+            .frame(
+                Frame::new()
+                    .fill(pal.raised)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(16))
+                    .shadow(ctx.global_style().visuals.window_shadow),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.heading("Delete permanently?");
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Permanently delete \"{}\"? This cannot be undone.",
+                        entry.name
+                    ))
+                    .color(pal.text),
+                );
+                ui.add_space(16.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let confirm_resp =
+                        ui.add_enabled(!busy, theme::danger_button("Delete permanently"));
+                    let cancel_resp = ui.add(theme::secondary_button(ctx, "Cancel"));
+                    outcome = crate::modal::confirm_dialog_buttons(
+                        ui,
+                        &confirm_resp,
+                        &cancel_resp,
+                        enter && !busy,
+                        esc,
+                    );
+                });
             });
-        });
-        if confirm && !app.sidebar.trash.busy {
+        if matches!(outcome, crate::modal::Outcome::Accept) && !app.sidebar.trash.busy {
             app.sidebar.trash.confirm_delete = None;
             app.sidebar.trash.start_delete_one(entry);
-        } else if cancel || resp.should_close() {
+        } else if matches!(outcome, crate::modal::Outcome::Cancel) || resp.should_close() {
             app.sidebar.trash.confirm_delete = None;
         }
     }

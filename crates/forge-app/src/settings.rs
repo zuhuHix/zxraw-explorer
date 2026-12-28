@@ -162,6 +162,43 @@ pub enum ViewMode {
     Columns,
 }
 
+/// How items are organized into sections in Thumbnail (Grid) view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum GridGroupBy {
+    #[default]
+    None,
+    Type,
+    Extension,
+    DateModified,
+}
+
+impl GridGroupBy {
+    pub const ALL: [Self; 4] = [
+        Self::None,
+        Self::Type,
+        Self::Extension,
+        Self::DateModified,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Type => "File type",
+            Self::Extension => "Extension",
+            Self::DateModified => "Date modified",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::None => "Off",
+            Self::Type => "File type",
+            Self::Extension => "Extension",
+            Self::DateModified => "Date",
+        }
+    }
+}
+
 /// What typing a name in the file list does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ListTyping {
@@ -196,6 +233,7 @@ pub struct Settings {
     pub confirm_recycle: bool,
     pub default_sort: Lenient<SortSpec>,
     pub default_view: Lenient<ViewMode>,
+    pub grid_group_by: Lenient<GridGroupBy>,
     pub thumb_size: f32,
     pub thumb_mem_cache_mb: u64,
     pub thumb_disk_cache_mb: u64,
@@ -281,6 +319,7 @@ impl Default for Settings {
             confirm_recycle: false,
             default_sort: SortSpec::default().into(),
             default_view: ViewMode::Details.into(),
+            grid_group_by: GridGroupBy::None.into(),
             thumb_size: 160.0,
             thumb_mem_cache_mb: 512,
             thumb_disk_cache_mb: 4096,
@@ -804,5 +843,17 @@ mod tests {
         );
         let settings: Settings = serde_json::from_str(r#"{"use_xwayland": true}"#).unwrap();
         assert!(settings.use_xwayland);
+    }
+
+    #[test]
+    fn grid_group_by_defaults_to_none_and_round_trips() {
+        assert_eq!(*Settings::default().grid_group_by, GridGroupBy::None);
+        let old: Settings = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(*old.grid_group_by, GridGroupBy::None);
+        let typed: Settings = serde_json::from_str(r#"{"grid_group_by": "Type"}"#).unwrap();
+        assert_eq!(*typed.grid_group_by, GridGroupBy::Type);
+        let unknown: Settings = serde_json::from_str(r#"{"grid_group_by": "Camera"}"#).unwrap();
+        assert_eq!(*unknown.grid_group_by, GridGroupBy::None);
+        assert!(unknown.grid_group_by.has_unknown());
     }
 }

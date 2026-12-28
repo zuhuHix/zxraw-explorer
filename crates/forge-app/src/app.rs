@@ -419,6 +419,7 @@ impl ZxrawApp {
         let mut p = Pane::new(path, *self.settings.default_sort, view);
         p.show_hidden = self.settings.show_hidden;
         p.show_system = self.settings.show_system;
+        p.grid_group_by = *self.settings.grid_group_by;
         p
     }
 
@@ -1416,14 +1417,20 @@ impl ZxrawApp {
         let dual = self.tab().right.is_some();
         let focused = !dual || self.tab().focus == side;
         let id = egui::Id::new(("pane", self.active, side == Side::Right));
-        let thumb_size = self.settings.thumb_size;
         let events = {
-            let Self { tabs, active, ops, .. } = self;
+            let Self {
+                tabs,
+                active,
+                ops,
+                settings,
+                ..
+            } = self;
             let tab = &mut tabs[*active];
             let pane = match side {
                 Side::Left => &mut tab.left,
                 Side::Right => tab.right.as_mut().expect("right pane"),
             };
+            let prev_group_by = pane.grid_group_by;
             if dual {
                 // Single-line header reserving the focus dot slot on both panes so titles align,
                 // with middle-elided secondary path and full-path hover tooltip.
@@ -1486,10 +1493,32 @@ impl ZxrawApp {
                                 archive: &mut ops.archive,
                                 view,
                             };
-                            views::grid(ui, pane, focused, id, thumb_size, &mut thumbs)
+                            let ev = views::grid(
+                                ui,
+                                pane,
+                                focused,
+                                id,
+                                &mut settings.thumb_size,
+                                &mut thumbs,
+                            );
+                            if pane.grid_group_by != prev_group_by {
+                                settings.grid_group_by.set(pane.grid_group_by);
+                            }
+                            ev
                         }
                         (ViewMode::Grid, None) => {
-                            views::grid(ui, pane, focused, id, thumb_size, &mut none)
+                            let ev = views::grid(
+                                ui,
+                                pane,
+                                focused,
+                                id,
+                                &mut settings.thumb_size,
+                                &mut none,
+                            );
+                            if pane.grid_group_by != prev_group_by {
+                                settings.grid_group_by.set(pane.grid_group_by);
+                            }
+                            ev
                         }
                         (ViewMode::Columns, _) => {
                             let mut preview_ctx = crate::columns_view::ColumnsPreviewCtx {
@@ -1512,7 +1541,18 @@ impl ZxrawApp {
                         views::details(ui, pane, focused, id, &ops.grid_provider())
                     }
                     ViewMode::Grid => {
-                        views::grid(ui, pane, focused, id, thumb_size, &mut ops.grid_provider())
+                        let ev = views::grid(
+                            ui,
+                            pane,
+                            focused,
+                            id,
+                            &mut settings.thumb_size,
+                            &mut ops.grid_provider(),
+                        );
+                        if pane.grid_group_by != prev_group_by {
+                            settings.grid_group_by.set(pane.grid_group_by);
+                        }
+                        ev
                     }
                     ViewMode::Columns => {
                         let (mut thumbs, mut preview_ctx) = ops.columns_providers();

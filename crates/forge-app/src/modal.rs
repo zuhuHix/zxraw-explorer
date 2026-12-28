@@ -199,13 +199,9 @@ pub fn show(modal: &mut Modal, ctx: &egui::Context) -> Outcome {
                     } else {
                         theme::primary_button(ctx, &c.confirm_label)
                     };
-                    // Dangerous confirmations do not accept Enter — require a deliberate click.
-                    if ui.add(btn).clicked() || (enter && !c.danger) {
-                        out = Outcome::Accept;
-                    }
-                    if ui.add(theme::secondary_button(ctx, "Cancel")).clicked() || esc {
-                        out = Outcome::Cancel;
-                    }
+                    let confirm_resp = ui.add(btn);
+                    let cancel_resp = ui.add(theme::secondary_button(ctx, "Cancel"));
+                    out = confirm_dialog_buttons(ui, &confirm_resp, &cancel_resp, enter, esc);
                 });
             }
             Modal::Report {
@@ -265,6 +261,77 @@ pub fn show(modal: &mut Modal, ctx: &egui::Context) -> Outcome {
     out
 }
 
+/// Keeps keyboard focus inside a Cancel/Confirm button pair (with Confirm focused initially),
+/// paints a visible focus ring around the active button, and maps Enter/Escape/clicks to an
+/// [`Outcome`]. Expects `cancel` visually to the left of `confirm` (right-to-left button row).
+pub(crate) fn confirm_dialog_buttons(
+    ui: &egui::Ui,
+    confirm: &egui::Response,
+    cancel: &egui::Response,
+    enter: bool,
+    esc: bool,
+) -> Outcome {
+    let was_cancel_focused = cancel.has_focus();
+    let mut confirm_focused = confirm.has_focus();
+    let mut cancel_focused = was_cancel_focused;
+
+    if !confirm_focused && !cancel_focused && confirm.enabled() {
+        confirm.request_focus();
+        confirm_focused = true;
+    } else if confirm.enabled() {
+        let (tab, left, right) = ui.ctx().input_mut(|i| {
+            let tab = i.consume_key(egui::Modifiers::NONE, Key::Tab)
+                || i.consume_key(egui::Modifiers::SHIFT, Key::Tab);
+            let left = i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft);
+            let right = i.consume_key(egui::Modifiers::NONE, Key::ArrowRight);
+            (tab, left, right)
+        });
+        if tab || left || right {
+            ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+            let target_cancel = if left {
+                true
+            } else if right {
+                false
+            } else {
+                !was_cancel_focused
+            };
+            if target_cancel {
+                cancel.request_focus();
+                cancel_focused = true;
+                confirm_focused = false;
+            } else {
+                confirm.request_focus();
+                confirm_focused = true;
+                cancel_focused = false;
+            }
+        }
+    }
+
+    if confirm_focused {
+        paint_button_focus(ui, confirm.rect);
+    } else if cancel_focused {
+        paint_button_focus(ui, cancel.rect);
+    }
+
+    if cancel.clicked() || esc || (enter && was_cancel_focused) {
+        Outcome::Cancel
+    } else if confirm.clicked() || (enter && !was_cancel_focused) {
+        Outcome::Accept
+    } else {
+        Outcome::None
+    }
+}
+
+/// Crisp keyboard focus ring around a modal action button so Enter-to-confirm is obvious.
+pub(crate) fn paint_button_focus(ui: &egui::Ui, rect: egui::Rect) {
+    ui.painter().rect_stroke(
+        rect.expand(2.5),
+        CornerRadius::same(10),
+        Stroke::new(1.75, theme::focus_ring(ui.ctx())),
+        egui::StrokeKind::Inside,
+    );
+}
+
 /// Warnings as report text ("warning <path>: <reason>"), as logged and copied.
 pub fn warning_lines(warnings: &[OpIssue]) -> Vec<String> {
     warnings
@@ -290,4 +357,119 @@ pub fn describe_items(paths: &[PathBuf]) -> String {
         String::new()
     };
     format!("{}{}", names.join(", "), more)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key_event(key: Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn run_frame(ctx: &egui::Context, modal: &mut Modal, events: Vec<egui::Event>) -> Outcome {
+        let mut out = Outcome::None;
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            out = show(modal, ui.ctx());
+        });
+        output.drop_without_applying_deltas();
+        out
+    }
+
+    fn delete_confirm() -> Modal {
+        Modal::Confirm(Confirm {
+            kind: ConfirmKind::DeletePermanently(vec![PathBuf::from("a.pdf")]),
+            title: "Delete permanently".into(),
+            body: "Permanently delete 1 item(s)?".into(),
+            confirm_label: "Delete permanently".into(),
+            danger: true,
+        })
+    }
+
+    #[test]
+    fn danger_confirm_focuses_confirm_button_and_accepts_enter() {
+        let ctx = egui::Context::default();
+        let mut modal = delete_confirm();
+
+        // First frame opens the modal and focuses the confirm button.
+        assert!(matches!(run_frame(&ctx, &mut modal, vec![]), Outcome::None));
+        // Second frame: pressing Enter immediately confirms without moving the mouse.
+        assert!(matches!(
+            run_frame(
+                &ctx,
+                &mut modal,
+                vec![key_event(Key::Enter, egui::Modifiers::NONE)],
+            ),
+            Outcome::Accept
+        ));
+    }
+
+    #[test]
+    fn confirm_dialog_accepts_enter_even_while_shift_is_still_held() {
+        let ctx = egui::Context::default();
+        let mut modal = delete_confirm();
+
+        assert!(matches!(run_frame(&ctx, &mut modal, vec![]), Outcome::None));
+        assert!(matches!(
+            run_frame(
+                &ctx,
+                &mut modal,
+                vec![key_event(Key::Enter, egui::Modifiers::SHIFT)],
+            ),
+            Outcome::Accept
+        ));
+    }
+
+    #[test]
+    fn arrow_left_or_tab_moves_focus_to_cancel_so_enter_cancels() {
+        let ctx = egui::Context::default();
+        let mut modal = delete_confirm();
+
+        // Frame 1: open (confirm focused).
+        assert!(matches!(run_frame(&ctx, &mut modal, vec![]), Outcome::None));
+        // Frame 2: ArrowLeft moves focus to Cancel.
+        assert!(matches!(
+            run_frame(
+                &ctx,
+                &mut modal,
+                vec![key_event(Key::ArrowLeft, egui::Modifiers::NONE)],
+            ),
+            Outcome::None
+        ));
+        // Frame 3: Enter now cancels instead of deleting.
+        assert!(matches!(
+            run_frame(
+                &ctx,
+                &mut modal,
+                vec![key_event(Key::Enter, egui::Modifiers::NONE)],
+            ),
+            Outcome::Cancel
+        ));
+    }
+
+    #[test]
+    fn escape_cancels_confirm_dialog() {
+        let ctx = egui::Context::default();
+        let mut modal = delete_confirm();
+
+        assert!(matches!(run_frame(&ctx, &mut modal, vec![]), Outcome::None));
+        assert!(matches!(
+            run_frame(
+                &ctx,
+                &mut modal,
+                vec![key_event(Key::Escape, egui::Modifiers::NONE)],
+            ),
+            Outcome::Cancel
+        ));
+    }
 }
