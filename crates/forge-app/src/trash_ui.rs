@@ -22,6 +22,11 @@ enum TrashJobResult {
         entry: TrashEntry,
         outcome: Result<RestoreOutcome, String>,
     },
+    RestoredBatch {
+        restored: Vec<PathBuf>,
+        conflicts: Vec<(TrashEntry, PathBuf)>,
+        errors: Vec<String>,
+    },
     DeletedOne {
         name: String,
         result: Result<(), String>,
@@ -116,6 +121,9 @@ impl TrashState {
     }
 
     fn start_restore(&mut self, entry: TrashEntry, custom_dest: Option<PathBuf>) {
+        if self.busy {
+            return;
+        }
         self.busy = true;
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
@@ -132,7 +140,44 @@ impl TrashState {
             });
     }
 
+    fn start_restore_batch(&mut self, entries: Vec<TrashEntry>) {
+        if self.busy || entries.is_empty() {
+            return;
+        }
+        if entries.len() == 1 {
+            let entry = entries.into_iter().next().unwrap();
+            self.start_restore(entry, None);
+            return;
+        }
+        self.busy = true;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("trash-restore-batch".into())
+            .spawn(move || {
+                let mut restored = Vec::new();
+                let mut conflicts = Vec::new();
+                let mut errors = Vec::new();
+                for entry in entries {
+                    match forge_win::recycle::restore_trash_entry(&entry) {
+                        Ok(RestoreOutcome::Restored(dest)) => restored.push(dest),
+                        Ok(RestoreOutcome::Conflict(dest)) => conflicts.push((entry, dest)),
+                        Err(e) => errors.push(format!("{}: {e}", entry.name)),
+                    }
+                }
+                let _ = tx.send(TrashJobResult::RestoredBatch {
+                    restored,
+                    conflicts,
+                    errors,
+                });
+                ctx.request_repaint();
+            });
+    }
+
     fn start_delete_one(&mut self, entry: TrashEntry) {
+        if self.busy {
+            return;
+        }
         self.busy = true;
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
@@ -148,6 +193,9 @@ impl TrashState {
     }
 
     fn start_empty(&mut self) {
+        if self.busy {
+            return;
+        }
         self.busy = true;
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
@@ -249,6 +297,48 @@ pub fn tick(app: &mut ZxrawApp) {
                         toasts.push((format!("Could not restore {}: {err}", entry.name), true));
                     }
                 }
+            }
+            TrashJobResult::RestoredBatch {
+                restored,
+                conflicts,
+                errors,
+            } => {
+                app.sidebar.trash.busy = false;
+                for dest in &restored {
+                    if let Some(parent) = dest.parent() {
+                        refresh_dirs.push(parent.to_path_buf());
+                    }
+                }
+                if !restored.is_empty() {
+                    let n = restored.len();
+                    toasts.push((
+                        format!("Restored {n} {}", if n == 1 { "item" } else { "items" }),
+                        false,
+                    ));
+                }
+                if !errors.is_empty() {
+                    toasts.push((
+                        format!(
+                            "Could not restore {} item(s): {}",
+                            errors.len(),
+                            errors[0]
+                        ),
+                        true,
+                    ));
+                }
+                if let Some((first_entry, first_dest)) = conflicts.first().cloned() {
+                    if conflicts.len() > 1 {
+                        toasts.push((
+                            format!(
+                                "{} items already exist at their original locations",
+                                conflicts.len()
+                            ),
+                            true,
+                        ));
+                    }
+                    app.sidebar.trash.conflict = Some((first_entry, first_dest));
+                }
+                needs_refresh = true;
             }
             TrashJobResult::DeletedOne { name, result } => {
                 app.sidebar.trash.busy = false;
@@ -535,29 +625,31 @@ pub fn window(app: &mut ZxrawApp, ctx: &egui::Context) {
     if let Some(entry) = action_restore {
         app.sidebar.trash.start_restore(entry, None);
     } else if action_restore_selected {
-        let first = app
+        let selected_entries: Vec<TrashEntry> = app
             .sidebar
             .trash
             .entries
             .iter()
-            .find(|e| app.sidebar.trash.selected.contains(&e.trashed_path))
-            .cloned();
-        if let Some(entry) = first {
-            app.sidebar.trash.start_restore(entry, None);
-        }
+            .filter(|e| app.sidebar.trash.selected.contains(&e.trashed_path))
+            .cloned()
+            .collect();
+        app.sidebar.trash.start_restore_batch(selected_entries);
     }
     if let Some(entry) = action_delete_confirm {
         app.sidebar.trash.confirm_delete = Some(entry);
     }
 
-    // Explicit confirmation modal for Empty Trash.
+    // Explicit confirmation modal for Empty Trash (count & bytes from one consistent snapshot).
     if app.sidebar.trash.confirm_empty {
-        let summary = app.sidebar.trash.summary();
-        let count = app.sidebar.trash.entries.len().max(summary.count);
-        let bytes = if app.sidebar.trash.entries.is_empty() {
-            summary.total_bytes
+        let busy = app.sidebar.trash.busy;
+        let (count, bytes) = if !app.sidebar.trash.entries.is_empty() {
+            (
+                app.sidebar.trash.entries.len(),
+                app.sidebar.trash.entries.iter().map(|e| e.size_bytes).sum(),
+            )
         } else {
-            app.sidebar.trash.entries.iter().map(|e| e.size_bytes).sum()
+            let summary = app.sidebar.trash.summary();
+            (summary.count, summary.total_bytes)
         };
         let esc = ctx.input(|i| i.key_pressed(Key::Escape));
         let mut confirm = false;
@@ -574,7 +666,12 @@ pub fn window(app: &mut ZxrawApp, ctx: &egui::Context) {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if ui
-                    .button(RichText::new("Empty Trash").color(ui.visuals().error_fg_color))
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(
+                            RichText::new("Empty Trash").color(ui.visuals().error_fg_color),
+                        ),
+                    )
                     .clicked()
                 {
                     confirm = true;
@@ -584,7 +681,7 @@ pub fn window(app: &mut ZxrawApp, ctx: &egui::Context) {
                 }
             });
         });
-        if confirm {
+        if confirm && !app.sidebar.trash.busy {
             app.sidebar.trash.confirm_empty = false;
             app.sidebar.trash.start_empty();
         } else if cancel || resp.should_close() {
@@ -594,6 +691,7 @@ pub fn window(app: &mut ZxrawApp, ctx: &egui::Context) {
 
     // Explicit confirmation modal for deleting one item permanently.
     if let Some(entry) = app.sidebar.trash.confirm_delete.clone() {
+        let busy = app.sidebar.trash.busy;
         let esc = ctx.input(|i| i.key_pressed(Key::Escape));
         let mut confirm = false;
         let mut cancel = false;
@@ -608,7 +706,13 @@ pub fn window(app: &mut ZxrawApp, ctx: &egui::Context) {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if ui
-                    .button(RichText::new("Delete permanently").color(ui.visuals().error_fg_color))
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(
+                            RichText::new("Delete permanently")
+                                .color(ui.visuals().error_fg_color),
+                        ),
+                    )
                     .clicked()
                 {
                     confirm = true;
@@ -618,7 +722,7 @@ pub fn window(app: &mut ZxrawApp, ctx: &egui::Context) {
                 }
             });
         });
-        if confirm {
+        if confirm && !app.sidebar.trash.busy {
             app.sidebar.trash.confirm_delete = None;
             app.sidebar.trash.start_delete_one(entry);
         } else if cancel || resp.should_close() {
@@ -628,6 +732,7 @@ pub fn window(app: &mut ZxrawApp, ctx: &egui::Context) {
 
     // Conflict modal when original destination already exists (never overwrites).
     if let Some((entry, dest)) = app.sidebar.trash.conflict.clone() {
+        let busy = app.sidebar.trash.busy;
         let esc = ctx.input(|i| i.key_pressed(Key::Escape));
         let alt = alternate_restore_path(&dest);
         let alt_name = alt
@@ -647,7 +752,13 @@ pub fn window(app: &mut ZxrawApp, ctx: &egui::Context) {
             ));
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.button(format!("Restore as \"{alt_name}\"")).clicked() {
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(format!("Restore as \"{alt_name}\"")),
+                    )
+                    .clicked()
+                {
                     restore_alt = true;
                 }
                 if ui.button("Cancel").clicked() || esc {
@@ -655,7 +766,7 @@ pub fn window(app: &mut ZxrawApp, ctx: &egui::Context) {
                 }
             });
         });
-        if restore_alt {
+        if restore_alt && !app.sidebar.trash.busy {
             app.sidebar.trash.conflict = None;
             app.sidebar.trash.start_restore(entry, Some(alt));
         } else if cancel || resp.should_close() {

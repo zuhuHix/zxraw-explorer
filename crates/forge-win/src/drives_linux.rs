@@ -225,7 +225,7 @@ pub(crate) fn visible_mounts(all: &[Mount], home: Option<&Path>) -> Vec<Mount> {
 }
 
 /// True for file systems served over the network.
-fn is_network_fs(fs: &str) -> bool {
+pub(crate) fn is_network_fs(fs: &str) -> bool {
     NETWORK_FS.contains(&fs)
 }
 
@@ -351,8 +351,12 @@ pub(crate) fn statvfs_space(path: &Path) -> io::Result<(u64, u64)> {
     Ok((unit * st.f_blocks as u64, unit * st.f_bavail as u64))
 }
 
+/// Maximum bytes read from a helper command's stdout or stderr (4 MiB).
+const MAX_CMD_OUTPUT: u64 = 4 * 1024 * 1024;
+
 /// Runs a command with argument vectors (never a shell) and a hard timeout, capturing stdout
-/// and stderr on helper threads so pipes never block the child.
+/// and stderr on helper threads with bounded byte reads + lossy UTF-8 conversion so non-UTF-8
+/// volume labels or mount names never discard the whole output.
 pub(crate) fn run_cmd_timeout(
     program: &str,
     args: &[&str],
@@ -366,26 +370,26 @@ pub(crate) fn run_cmd_timeout(
         .spawn()?;
 
     let (out_tx, out_rx) = mpsc::channel();
-    if let Some(mut stdout) = child.stdout.take() {
+    if let Some(stdout) = child.stdout.take() {
         let _ = std::thread::Builder::new()
             .name("forge-cmd-out".into())
             .spawn(move || {
-                let mut buf = String::new();
-                let _ = stdout.read_to_string(&mut buf);
-                let _ = out_tx.send(buf);
+                let mut buf = Vec::new();
+                let _ = stdout.take(MAX_CMD_OUTPUT).read_to_end(&mut buf);
+                let _ = out_tx.send(String::from_utf8_lossy(&buf).into_owned());
             });
     } else {
         let _ = out_tx.send(String::new());
     }
 
     let (err_tx, err_rx) = mpsc::channel();
-    if let Some(mut stderr) = child.stderr.take() {
+    if let Some(stderr) = child.stderr.take() {
         let _ = std::thread::Builder::new()
             .name("forge-cmd-err".into())
             .spawn(move || {
-                let mut buf = String::new();
-                let _ = stderr.read_to_string(&mut buf);
-                let _ = err_tx.send(buf);
+                let mut buf = Vec::new();
+                let _ = stderr.take(MAX_CMD_OUTPUT).read_to_end(&mut buf);
+                let _ = err_tx.send(String::from_utf8_lossy(&buf).into_owned());
             });
     } else {
         let _ = err_tx.send(String::new());
@@ -733,10 +737,15 @@ pub(crate) fn parse_gvfs_dir_name(name: &str) -> Option<GvfsDirInfo> {
     let authority = |h: &str| {
         let mut s = String::new();
         if let Some(u) = &user {
-            s.push_str(u);
+            s.push_str(&crate::shell::linux::percent_encode(u.as_bytes(), false));
             s.push('@');
         }
-        s.push_str(h);
+        // Keep IPv6 brackets/colons as-is; encode other host characters if needed.
+        if h.starts_with('[') && h.ends_with(']') {
+            s.push_str(h);
+        } else {
+            s.push_str(&crate::shell::linux::percent_encode(h.as_bytes(), false));
+        }
         if let Some(p) = &port {
             s.push(':');
             s.push_str(p);
@@ -751,7 +760,8 @@ pub(crate) fn parse_gvfs_dir_name(name: &str) -> Option<GvfsDirInfo> {
                 return None;
             }
             let label = format!("{share} on {host}");
-            let uri = format!("smb://{}/{share}", authority(&host));
+            let enc_share = crate::shell::linux::percent_encode(share.as_bytes(), false);
+            let uri = format!("smb://{}/{enc_share}", authority(&host));
             Some(GvfsDirInfo {
                 scheme: "smb".into(),
                 kind: DriveKind::Network,
@@ -804,8 +814,9 @@ pub(crate) fn parse_gvfs_dir_name(name: &str) -> Option<GvfsDirInfo> {
             let ssl = params.get("ssl").is_some_and(|v| v == "true");
             let proto = if ssl { "davs" } else { "dav" };
             let prefix = params.get("prefix").cloned().unwrap_or_default();
+            let enc_prefix = crate::shell::linux::percent_encode(prefix.as_bytes(), true);
             let label = format!("{host} (WebDAV)");
-            let uri = format!("{proto}://{}{prefix}", authority(&host));
+            let uri = format!("{proto}://{}{enc_prefix}", authority(&host));
             Some(GvfsDirInfo {
                 scheme: proto.into(),
                 kind: DriveKind::Network,
@@ -823,7 +834,8 @@ pub(crate) fn parse_gvfs_dir_name(name: &str) -> Option<GvfsDirInfo> {
             } else {
                 friendly
             };
-            let uri = format!("mtp://{raw_host}/");
+            let enc_host = crate::shell::linux::percent_encode(raw_host.as_bytes(), false);
+            let uri = format!("mtp://{enc_host}/");
             Some(GvfsDirInfo {
                 scheme: "mtp".into(),
                 kind: DriveKind::Removable,
@@ -840,7 +852,8 @@ pub(crate) fn parse_gvfs_dir_name(name: &str) -> Option<GvfsDirInfo> {
             } else {
                 format!("Camera ({})", raw_host.replace('_', " "))
             };
-            let uri = format!("gphoto2://{raw_host}/");
+            let enc_host = crate::shell::linux::percent_encode(raw_host.as_bytes(), false);
+            let uri = format!("gphoto2://{enc_host}/");
             Some(GvfsDirInfo {
                 scheme: "gphoto2".into(),
                 kind: DriveKind::Removable,
@@ -852,7 +865,8 @@ pub(crate) fn parse_gvfs_dir_name(name: &str) -> Option<GvfsDirInfo> {
         }
         "afc" => {
             let raw_host = params.get("host").cloned().unwrap_or_default();
-            let uri = format!("afc://{raw_host}/");
+            let enc_host = crate::shell::linux::percent_encode(raw_host.as_bytes(), false);
+            let uri = format!("afc://{enc_host}/");
             Some(GvfsDirInfo {
                 scheme: "afc".into(),
                 kind: DriveKind::Removable,
@@ -866,7 +880,7 @@ pub(crate) fn parse_gvfs_dir_name(name: &str) -> Option<GvfsDirInfo> {
             if host.is_empty() {
                 return None;
             }
-            let uri = format!("nfs://{host}/");
+            let uri = format!("nfs://{}/", authority(&host));
             Some(GvfsDirInfo {
                 scheme: "nfs".into(),
                 kind: DriveKind::Network,
@@ -896,6 +910,24 @@ pub(crate) fn parse_gvfs_dir_name(name: &str) -> Option<GvfsDirInfo> {
     }
 }
 
+/// Extracts `(optional_user, host_without_brackets_or_port)` from a URI authority, handling
+/// bracketed IPv6 addresses (`[fe80::1]:22`) cleanly before splitting `:port`.
+fn split_authority_user_host(auth: &str) -> (Option<&str>, &str) {
+    let (user, host_port) = match auth.rsplit_once('@') {
+        Some((u, hp)) => (Some(u), hp),
+        None => (None, auth),
+    };
+    let host = if let Some(after_open) = host_port.strip_prefix('[') {
+        match after_open.split_once(']') {
+            Some((ipv6, _)) => ipv6,
+            None => host_port,
+        }
+    } else {
+        host_port.split_once(':').map_or(host_port, |(h, _)| h)
+    };
+    (user, host)
+}
+
 /// Checks whether a [`GioMount`] matches a parsed GVFS FUSE directory entry.
 fn gio_matches_gvfs_dir(gio: &GioMount, dir: &GvfsDirInfo) -> bool {
     let uri = gio.default_location.as_deref().unwrap_or(&gio.uri);
@@ -912,20 +944,15 @@ fn gio_matches_gvfs_dir(gio: &GioMount, dir: &GvfsDirInfo) -> bool {
             let host = dir
                 .params
                 .get("server")
-                .map(|s| s.to_ascii_lowercase())
+                .map(|s| s.trim_matches(['[', ']']).to_ascii_lowercase())
                 .unwrap_or_default();
             let share = dir
                 .params
                 .get("share")
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
-            // Authority may have optional `user@` and `:port`.
             let (auth, path) = decoded_rest.split_once('/').unwrap_or((&decoded_rest, ""));
-            let auth_host = auth
-                .rsplit_once('@')
-                .map_or(auth, |(_, h)| h)
-                .split_once(':')
-                .map_or(auth.rsplit_once('@').map_or(auth, |(_, h)| h), |(h, _)| h);
+            let (_, auth_host) = split_authority_user_host(auth);
             let uri_share = path.split('/').next().unwrap_or_default();
             auth_host == host && uri_share == share
         }
@@ -933,14 +960,10 @@ fn gio_matches_gvfs_dir(gio: &GioMount, dir: &GvfsDirInfo) -> bool {
             let host = dir
                 .params
                 .get("host")
-                .map(|s| s.to_ascii_lowercase())
+                .map(|s| s.trim_matches(['[', ']']).to_ascii_lowercase())
                 .unwrap_or_default();
             let auth = decoded_rest.split('/').next().unwrap_or_default();
-            let (uri_user, host_port) = match auth.rsplit_once('@') {
-                Some((u, hp)) => (Some(u), hp),
-                None => (None, auth),
-            };
-            let auth_host = host_port.split_once(':').map_or(host_port, |(h, _)| h);
+            let (uri_user, auth_host) = split_authority_user_host(auth);
             if auth_host != host {
                 return false;
             }
@@ -957,8 +980,12 @@ fn gio_matches_gvfs_dir(gio: &GioMount, dir: &GvfsDirInfo) -> bool {
                 .get("host")
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
-            let uri_host = decoded_rest.trim_end_matches('/');
-            !host.is_empty() && (uri_host == host || uri_host.starts_with(&host))
+            let uri_trimmed = decoded_rest.trim_end_matches('/');
+            !host.is_empty()
+                && (uri_trimmed == host
+                    || uri_trimmed
+                        .strip_prefix(&host)
+                        .is_some_and(|tail| tail.starts_with('/')))
         }
         _ => false,
     }
@@ -1122,9 +1149,19 @@ pub(crate) fn list_drives() -> Vec<DriveInfo> {
 
     // Append GVFS mounts (SMB, SFTP, FTP, MTP, gphoto2, WebDAV, etc.) without duplicates.
     let seen_roots: HashSet<PathBuf> = infos.iter().map(|d| d.root.clone()).collect();
+    let canonical_dev = |dev: &str| -> String {
+        if dev.starts_with("/dev/") {
+            std::fs::canonicalize(dev)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| dev.to_string())
+        } else {
+            dev.to_string()
+        }
+    };
     let mounted_devices: HashSet<String> = infos
         .iter()
-        .filter_map(|d| d.device.clone())
+        .filter_map(|d| d.device.as_deref())
+        .map(canonical_dev)
         .collect();
     let gvfs_root = gvfs_root_dir();
     for gvfs_drive in discover_gvfs_drives(&gvfs_root, gio_mounts) {
@@ -1140,7 +1177,7 @@ pub(crate) fn list_drives() -> Vec<DriveInfo> {
         if vol
             .unix_device
             .as_deref()
-            .is_some_and(|dev| mounted_devices.contains(dev))
+            .is_some_and(|dev| mounted_devices.contains(&canonical_dev(dev)))
         {
             continue;
         }
@@ -1391,12 +1428,13 @@ fn friendly_unmount_error(stderr: &str, default_msg: &str) -> String {
         .to_string()
 }
 
-/// Parses `Mounted /dev/sdb1 at /run/media/zuhu/MY_USB` from `udisksctl mount` stdout.
+/// Parses `Mounted /dev/sdb1 at /run/media/zuhu/MY_USB.` from `udisksctl mount` stdout.
 pub(crate) fn parse_udisksctl_mount_output(stdout: &str) -> Option<PathBuf> {
     for line in stdout.lines() {
         let trimmed = line.trim();
         if let Some((_, rest)) = trimmed.split_once(" at ") {
-            let path = rest.trim().trim_end_matches('.');
+            let trimmed_rest = rest.trim();
+            let path = trimmed_rest.strip_suffix('.').unwrap_or(trimmed_rest);
             if path.starts_with('/') {
                 return Some(PathBuf::from(path));
             }
@@ -1415,36 +1453,40 @@ pub(crate) fn mount_drive(
         .map(str::trim)
         .filter(|d| d.starts_with("/dev/") && !d.chars().any(char::is_control))
     {
+        let canonical_target = std::fs::canonicalize(dev).ok();
+        let find_mounted = || -> Option<PathBuf> {
+            read_mounts().ok().and_then(|all| {
+                all.into_iter()
+                    .find(|m| {
+                        m.source == dev
+                            || (canonical_target.is_some()
+                                && m.source.starts_with("/dev/")
+                                && std::fs::canonicalize(&m.source).ok() == canonical_target)
+                    })
+                    .map(|m| m.mount_point)
+            })
+        };
         match run_cmd_timeout(
             "udisksctl",
             &["mount", "--no-user-interaction", "-b", dev],
             UNMOUNT_TIMEOUT,
         ) {
             Ok((true, stdout, _)) => {
-                if let Some(mp) = parse_udisksctl_mount_output(&stdout) {
+                if let Some(mp) = parse_udisksctl_mount_output(&stdout).or_else(find_mounted) {
                     return Ok(mp);
                 }
-                if let Ok(all) = read_mounts()
-                    && let Some(m) = all.into_iter().find(|m| m.source == dev)
-                {
-                    return Ok(m.mount_point);
-                }
+                return Err(WinError::Api {
+                    op: "mount drive",
+                    code: 0,
+                    message: format!("mounted {dev}, but its mount folder was not found"),
+                });
             }
             Ok((false, _, stderr)) => {
                 let lower = stderr.to_ascii_lowercase();
                 if lower.contains("already mounted")
-                    && let Ok(all) = read_mounts()
-                    && let Some(m) = all.into_iter().find(|m| m.source == dev)
+                    && let Some(mp) = find_mounted()
                 {
-                    return Ok(m.mount_point);
-                }
-                // Try gio mount -d <dev> as fallback.
-                if let Ok((true, _, _)) =
-                    run_cmd_timeout("gio", &["mount", "-d", dev], UNMOUNT_TIMEOUT)
-                    && let Ok(all) = read_mounts()
-                    && let Some(m) = all.into_iter().find(|m| m.source == dev)
-                {
-                    return Ok(m.mount_point);
+                    return Ok(mp);
                 }
                 return Err(WinError::Api {
                     op: "mount drive",
@@ -1452,15 +1494,18 @@ pub(crate) fn mount_drive(
                     message: friendly_unmount_error(&stderr, "could not mount drive"),
                 });
             }
-            Err(_) => {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 // udisksctl absent: fall back to gio mount -d <dev>.
                 match run_cmd_timeout("gio", &["mount", "-d", dev], UNMOUNT_TIMEOUT) {
                     Ok((true, _, _)) => {
-                        if let Ok(all) = read_mounts()
-                            && let Some(m) = all.into_iter().find(|m| m.source == dev)
-                        {
-                            return Ok(m.mount_point);
+                        if let Some(mp) = find_mounted() {
+                            return Ok(mp);
                         }
+                        return Err(WinError::Api {
+                            op: "gio mount",
+                            code: 0,
+                            message: format!("mounted {dev}, but its mount folder was not found"),
+                        });
                     }
                     Ok((false, _, stderr)) => {
                         return Err(WinError::Api {
@@ -1477,6 +1522,13 @@ pub(crate) fn mount_drive(
                         });
                     }
                 }
+            }
+            Err(e) => {
+                return Err(WinError::Api {
+                    op: "mount drive",
+                    code: 0,
+                    message: e.to_string(),
+                });
             }
         }
     }
@@ -1527,6 +1579,16 @@ pub(crate) fn mount_drive(
     ))
 }
 
+/// Checks whether `root` is still actively mounted (in `/proc/self/mountinfo` or inside `gvfs_root`).
+fn is_mount_still_present(root: &Path, gvfs_root: &Path) -> bool {
+    if root.starts_with(gvfs_root) && root != gvfs_root {
+        return std::fs::symlink_metadata(root).is_ok();
+    }
+    read_mounts()
+        .map(|all| all.iter().any(|m| m.mount_point == root))
+        .unwrap_or(true)
+}
+
 /// Safely unmounts (and optionally powers off) a drive or GVFS mount on Linux.
 pub(crate) fn unmount_drive(
     root: &Path,
@@ -1571,35 +1633,58 @@ pub(crate) fn unmount_drive(
     )
     .map_err(WinError::Invalid)?;
 
-    let run = |cmd: &UnmountCommand| -> std::result::Result<(), (bool, String)> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CmdFailKind {
+        MissingOrUnsupported,
+        Other,
+    }
+
+    let run_unmount = |cmd: &UnmountCommand| -> std::result::Result<(), (CmdFailKind, String)> {
         let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
         match run_cmd_timeout(&cmd.program, &args, UNMOUNT_TIMEOUT) {
             Ok((true, _, _)) => Ok(()),
             Ok((false, _, stderr)) => {
                 let lower = stderr.to_ascii_lowercase();
-                if lower.contains("not mounted") || lower.contains("does not exist") {
-                    Ok(())
-                } else {
-                    Err((false, friendly_unmount_error(&stderr, "could not unmount")))
+                if lower.contains("not mounted") && !is_mount_still_present(root, &gvfs_root) {
+                    return Ok(());
                 }
+                let kind = if lower.contains("not supported") || lower.contains("unsupported") {
+                    CmdFailKind::MissingOrUnsupported
+                } else {
+                    CmdFailKind::Other
+                };
+                Err((kind, friendly_unmount_error(&stderr, "could not unmount")))
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Err((true, e.to_string())),
-            Err(e) => Err((false, e.to_string())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Err((CmdFailKind::MissingOrUnsupported, e.to_string()))
+            }
+            Err(e) => Err((CmdFailKind::Other, e.to_string())),
         }
     };
 
-    let mut used_fallback = false;
-    if let Err((missing, primary_err)) = run(&plan.primary) {
-        if let Some(ref fb) = plan.fallback {
-            used_fallback = true;
-            if let Err((_, fb_err)) = run(fb) {
-                let message = if missing { fb_err } else { primary_err };
+    let run_power_off = |cmd: &UnmountCommand| -> bool {
+        let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+        matches!(run_cmd_timeout(&cmd.program, &args, UNMOUNT_TIMEOUT), Ok((true, _, _)))
+    };
+
+    let mut used_eject_fallback = false;
+    if let Err((fail_kind, primary_err)) = run_unmount(&plan.primary) {
+        let allow_fallback = fail_kind == CmdFailKind::MissingOrUnsupported
+            || (plan.primary.program == "gio" && plan.fallback.is_some());
+        if allow_fallback && let Some(ref fb) = plan.fallback {
+            if let Err((_, fb_err)) = run_unmount(fb) {
+                let message = if fail_kind == CmdFailKind::MissingOrUnsupported {
+                    fb_err
+                } else {
+                    primary_err
+                };
                 return Err(WinError::Api {
                     op: "unmount",
                     code: 0,
                     message,
                 });
             }
+            used_eject_fallback = eject && fb.args.iter().any(|a| a == "-e");
         } else {
             return Err(WinError::Api {
                 op: "unmount",
@@ -1609,18 +1694,21 @@ pub(crate) fn unmount_drive(
         }
     }
 
-    if eject
-        && !used_fallback
-        && let Some(ref power_off) = plan.power_off
-    {
-        if run(power_off).is_ok() {
+    if eject {
+        if used_eject_fallback {
             return Ok(UnmountOutcome::Ejected);
         }
-        // Unmount already succeeded; power-off can legitimately fail on SD readers or
-        // multi-partition disks with another partition still mounted.
-        tracing::debug!("power-off skipped/unsupported after unmount for {}", root.display());
-    } else if eject && used_fallback {
-        return Ok(UnmountOutcome::Ejected);
+        if let Some(ref power_off) = plan.power_off {
+            if run_power_off(power_off) {
+                return Ok(UnmountOutcome::Ejected);
+            }
+            tracing::debug!(
+                "power-off skipped/unsupported after unmount for {}",
+                root.display()
+            );
+        } else if plan.primary.program == "gio" && plan.primary.args.iter().any(|a| a == "-e") {
+            return Ok(UnmountOutcome::Ejected);
+        }
     }
 
     Ok(UnmountOutcome::Unmounted)
@@ -1999,7 +2087,7 @@ Mount(2): dev on box -> sftp://dev@box.example.com/srv/
         let smb = parse_gvfs_dir_name("smb-share:server=nas.local,share=My%20Photos").unwrap();
         assert_eq!(smb.kind, DriveKind::Network);
         assert_eq!(smb.label, "My Photos on nas.local");
-        assert_eq!(smb.uri, "smb://nas.local/My Photos");
+        assert_eq!(smb.uri, "smb://nas.local/My%20Photos");
 
         let sftp = parse_gvfs_dir_name("sftp:host=box.example.com,user=dev,port=2222").unwrap();
         assert_eq!(sftp.kind, DriveKind::Network);
@@ -2014,11 +2102,46 @@ Mount(2): dev on box -> sftp://dev@box.example.com/srv/
         assert_eq!(mtp.kind, DriveKind::Removable);
         assert_eq!(mtp.label, "Google Pixel 7 1234");
 
-        let dav = parse_gvfs_dir_name("dav:host=cloud.example.com,ssl=true,prefix=%2Fdav").unwrap();
+        let dav = parse_gvfs_dir_name("dav:host=cloud.example.com,ssl=true,prefix=%2Fdav%20dir").unwrap();
         assert_eq!(dav.kind, DriveKind::Network);
-        assert_eq!(dav.uri, "davs://cloud.example.com/dav");
+        assert_eq!(dav.uri, "davs://cloud.example.com/dav%20dir");
 
         assert!(parse_gvfs_dir_name("not-a-gvfs-entry").is_none());
+    }
+
+    #[test]
+    fn gio_matches_handles_ipv6_and_mtp_boundaries() {
+        let ipv6_dir = parse_gvfs_dir_name("sftp:host=[fe80::1],user=dev,port=2222").unwrap();
+        let gio_ipv6 = GioMount {
+            name: "IPv6 Box".into(),
+            uri: "sftp://dev@[fe80::1]:2222/".into(),
+            default_location: None,
+            unix_device: None,
+            can_unmount: true,
+            can_eject: false,
+            is_removable: false,
+        };
+        assert!(gio_matches_gvfs_dir(&gio_ipv6, &ipv6_dir));
+
+        let mtp1 = parse_gvfs_dir_name("mtp:host=Phone_1").unwrap();
+        let gio_mtp10 = GioMount {
+            name: "Phone 10".into(),
+            uri: "mtp://Phone_10/".into(),
+            default_location: None,
+            unix_device: None,
+            can_unmount: true,
+            can_eject: false,
+            is_removable: true,
+        };
+        assert!(!gio_matches_gvfs_dir(&gio_mtp10, &mtp1));
+    }
+
+    #[test]
+    fn run_cmd_timeout_handles_non_utf8_stdout_lossily() {
+        let (ok, stdout, _) =
+            run_cmd_timeout("printf", &["a\\xffb"], Duration::from_secs(2)).unwrap();
+        assert!(ok);
+        assert!(stdout.starts_with('a') && stdout.ends_with('b'), "{stdout:?}");
     }
 
     #[test]
@@ -2190,6 +2313,10 @@ Volume(0): Pixel 8
         assert_eq!(
             parse_udisksctl_mount_output("Mounted /dev/sdc1 at /run/media/zuhu/CAMERA SD.\n"),
             Some(PathBuf::from("/run/media/zuhu/CAMERA SD"))
+        );
+        assert_eq!(
+            parse_udisksctl_mount_output("Mounted /dev/sdc1 at /run/media/zuhu/dir..\n"),
+            Some(PathBuf::from("/run/media/zuhu/dir."))
         );
         assert_eq!(parse_udisksctl_mount_output("Error mounting"), None);
     }

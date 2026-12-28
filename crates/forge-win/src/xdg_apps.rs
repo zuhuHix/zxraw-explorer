@@ -122,6 +122,12 @@ impl XdgDirs {
         for (i, _) in id.match_indices('-') {
             names.push(PathBuf::from(&id[..i]).join(&id[i + 1..]));
         }
+        if id.contains('-') {
+            let all_slashes = PathBuf::from(id.replace('-', "/"));
+            if !names.contains(&all_slashes) {
+                names.push(all_slashes);
+            }
+        }
         for dir in self.application_dirs() {
             for name in &names {
                 let path = dir.join(name);
@@ -540,6 +546,43 @@ pub fn mime_type_for_path(path: &Path) -> String {
     guess_mime_from_extension(path).to_string()
 }
 
+/// Recursively collects `(desktop_id, path)` entries under `root`, mapping subdirectories per
+/// the Desktop Entry spec (`sub/app.desktop` -> `sub-app.desktop`). Never follows directory
+/// symlinks and caps recursion depth.
+fn collect_desktop_entries(
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    out: &mut Vec<(String, PathBuf)>,
+) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let path = ent.path();
+        let Ok(md) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if md.is_dir() {
+            let next_prefix = if prefix.is_empty() {
+                format!("{name}-")
+            } else {
+                format!("{prefix}{name}-")
+            };
+            collect_desktop_entries(&path, &next_prefix, depth + 1, out);
+        } else if path.is_file() {
+            let id = format!("{prefix}{name}");
+            if is_desktop_id(&id) {
+                out.push((id, path));
+            }
+        }
+    }
+}
+
 /// Lists installed XDG desktop applications for `mime`, sorted with the default app first,
 /// then apps declaring support for `mime` (or its supertype), then other installed apps.
 pub fn apps_for_mime(dirs: &XdgDirs, mime: &str) -> Vec<DesktopApp> {
@@ -553,19 +596,21 @@ pub fn apps_for_mime(dirs: &XdgDirs, mime: &str) -> Vec<DesktopApp> {
         .map(|text| KeyFile::parse(&text))
         .collect();
 
-    let mut added_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut removed_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Apply Added/Removed associations in `mimeapps_files()` precedence order: the highest
+    // precedence file mentioning an app for `mime` decides (`Some(true)` = added, `Some(false)`
+    // = removed).
+    let mut assoc_override: BTreeMap<String, bool> = BTreeMap::new();
     for list in &lists {
         for group in [DEFAULTS, ADDED] {
             if let Some(v) = list.get(group, mime) {
                 for id in split_ids(&v) {
-                    added_ids.insert(id.to_string());
+                    assoc_override.entry(id.to_string()).or_insert(true);
                 }
             }
         }
         if let Some(v) = list.get(REMOVED, mime) {
             for id in split_ids(&v) {
-                removed_ids.insert(id.to_string());
+                assoc_override.entry(id.to_string()).or_insert(false);
             }
         }
     }
@@ -574,17 +619,10 @@ pub fn apps_for_mime(dirs: &XdgDirs, mime: &str) -> Vec<DesktopApp> {
     let mut apps = Vec::new();
 
     for app_dir in dirs.application_dirs() {
-        let Ok(rd) = fs::read_dir(&app_dir) else {
-            continue;
-        };
-        for ent in rd.flatten() {
-            let fname = ent.file_name();
-            let id = fname.to_string_lossy().into_owned();
-            if !is_desktop_id(&id) || !seen_ids.insert(id.clone()) {
-                continue;
-            }
-            let path = ent.path();
-            if !path.is_file() {
+        let mut found = Vec::new();
+        collect_desktop_entries(&app_dir, "", 0, &mut found);
+        for (id, path) in found {
+            if !seen_ids.insert(id.clone()) {
                 continue;
             }
             let Ok(text) = fs::read_to_string(&path) else {
@@ -630,8 +668,10 @@ pub fn apps_for_mime(dirs: &XdgDirs, mime: &str) -> Vec<DesktopApp> {
                 t == mime || supertype.as_deref() == Some(t.as_str())
             });
             let handles_mime = is_default
-                || (!removed_ids.contains(&id)
-                    && (declares_mime || added_ids.contains(&id)));
+                || match assoc_override.get(&id).copied() {
+                    Some(explicit) => explicit,
+                    None => declares_mime,
+                };
 
             apps.push(DesktopApp {
                 desktop_id: id,
@@ -665,7 +705,8 @@ pub fn apps_for_file(path: &Path) -> (String, Vec<DesktopApp>) {
 }
 
 /// Sets `desktop_id` as the user's default application for `mime` in
-/// `$XDG_CONFIG_HOME/mimeapps.list` (atomic rewrite).
+/// `$XDG_CONFIG_HOME/mimeapps.list` and any existing user-level `<desktop>-mimeapps.list`
+/// that already overrides `mime` (matching [`set_defaults`]).
 pub fn set_default_app_for_mime(dirs: &XdgDirs, mime: &str, desktop_id: &str) -> Result<()> {
     if !is_mime_type(mime) {
         return Err(WinError::Invalid(format!("invalid MIME type: {mime}")));
@@ -675,23 +716,44 @@ pub fn set_default_app_for_mime(dirs: &XdgDirs, mime: &str, desktop_id: &str) ->
             "invalid desktop id: {desktop_id}"
         )));
     }
-    let file = dirs.user_mimeapps();
-    edit_file(
-        &file,
-        |keys| {
-            let current = keys.get(DEFAULTS, mime);
-            let others = current.as_deref().map(split_ids).into_iter().flatten();
-            let value = join_ids(
-                std::iter::once(desktop_id).chain(others.filter(|id| *id != desktop_id)),
-            );
-            if current == value {
-                return Ok(None);
+    let mut targets = vec![dirs.user_mimeapps()];
+    for desktop in dirs.desktops.iter().filter(|d| is_safe_desktop(d)) {
+        targets.push(dirs.config_home.join(format!("{desktop}-mimeapps.list")));
+    }
+    for (index, file) in targets.iter().enumerate() {
+        let main = index == 0;
+        if !is_user_mimeapps(dirs, file) {
+            if main {
+                return Err(WinError::Invalid(format!(
+                    "{} is not the user's mimeapps.list",
+                    file.display()
+                )));
             }
-            keys.set(DEFAULTS, mime, value.as_deref());
-            Ok(Some(()))
-        },
-        |_| Ok(()),
-    )?;
+            continue;
+        }
+        if !main && !file.exists() {
+            continue;
+        }
+        edit_file(
+            file,
+            |keys| {
+                let current = keys.get(DEFAULTS, mime);
+                if !main && current.is_none() {
+                    return Ok(None);
+                }
+                let others = current.as_deref().map(split_ids).into_iter().flatten();
+                let value = join_ids(
+                    std::iter::once(desktop_id).chain(others.filter(|id| *id != desktop_id)),
+                );
+                if current == value {
+                    return Ok(None);
+                }
+                keys.set(DEFAULTS, mime, value.as_deref());
+                Ok(Some(()))
+            },
+            |_| Ok(()),
+        )?;
+    }
     Ok(())
 }
 
@@ -794,11 +856,14 @@ pub fn expand_exec_args(
     Some((program, args))
 }
 
-/// Launches `app` with `target` on Linux using `gio launch` first, falling back to spawning
-/// the parsed `Exec=` argument vector directly (never through a shell).
+/// Launches `app` with `target` on Linux using `gio launch` first (checking briefly for
+/// immediate launch errors), falling back to spawning the parsed `Exec=` argument vector
+/// directly (or via the user's terminal emulator when `app.terminal` is true).
 #[cfg(target_os = "linux")]
 pub fn launch_desktop_app(app: &DesktopApp, target: &Path) -> Result<()> {
+    use std::io::Read as _;
     use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
 
     let cwd = if target.is_dir() {
         Some(target)
@@ -813,17 +878,44 @@ pub fn launch_desktop_app(app: &DesktopApp, target: &Path) -> Result<()> {
         .arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     if let Some(dir) = cwd {
         gio.current_dir(dir);
     }
     if let Ok(mut child) = gio.spawn() {
-        let _ = std::thread::Builder::new()
-            .name("reap gio-launch".into())
-            .spawn(move || {
-                let _ = child.wait();
-            });
-        return Ok(());
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let mut quick_exit = None;
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    quick_exit = Some(status);
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+                Err(_) => break,
+            }
+        }
+        match quick_exit {
+            Some(status) if status.success() => return Ok(()),
+            Some(status) => {
+                let mut err_buf = Vec::new();
+                if let Some(stderr) = child.stderr.take() {
+                    let _ = stderr.take(4096).read_to_end(&mut err_buf);
+                }
+                tracing::debug!(
+                    "gio launch exited with {status} ({}); falling back to Exec=",
+                    String::from_utf8_lossy(&err_buf).trim()
+                );
+            }
+            None => {
+                let _ = std::thread::Builder::new()
+                    .name("reap gio-launch".into())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+                return Ok(());
+            }
+        }
     }
 
     // Fallback: direct argument-vector spawn from Exec=.
@@ -835,6 +927,9 @@ pub fn launch_desktop_app(app: &DesktopApp, target: &Path) -> Result<()> {
             app.name
         )));
     };
+    if app.terminal {
+        return crate::shell::linux::open_command_in_terminal(cwd, &program, &args);
+    }
     let mut cmd = Command::new(&program);
     cmd.args(&args)
         .stdin(Stdio::null())
@@ -1978,6 +2073,38 @@ mod tests {
         assert!(!list[1].is_default && list[1].handles_mime);
         assert!(!list[2].is_default && !list[2].handles_mime);
 
+        set_default_app_for_mime(d, "image/jpeg", "gimp.desktop").unwrap();
+        assert_eq!(id(d, "image/jpeg").as_deref(), Some("gimp.desktop"));
+    }
+
+    #[test]
+    fn apps_for_mime_recurses_subdirs_respects_precedence_and_updates_desktop_mimeapps() {
+        let e = env(&["x-cinnamon"]);
+        let d = &e.dirs;
+        let apps_dir = d.data_dirs[1].join("applications");
+        write(
+            &apps_dir.join("org/kde/gwenview.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Gwenview\nExec=gwenview %U\nMimeType=image/jpeg;\n",
+        );
+        write(
+            &apps_dir.join("gimp.desktop"),
+            "[Desktop Entry]\nType=Application\nName=GIMP\nExec=gimp %U\nMimeType=image/png;\n",
+        );
+        // Lower-precedence system file removes gimp; higher-precedence user file re-adds gimp.
+        write(
+            &d.config_dirs[0].join("mimeapps.list"),
+            "[Removed Associations]\nimage/jpeg=gimp.desktop;\n",
+        );
+        write(
+            &d.config_home.join("x-cinnamon-mimeapps.list"),
+            "[Default Applications]\nimage/jpeg=org-kde-gwenview.desktop;\n[Added Associations]\nimage/jpeg=gimp.desktop;\n",
+        );
+
+        let list = apps_for_mime(d, "image/jpeg");
+        assert!(list.iter().any(|a| a.desktop_id == "org-kde-gwenview.desktop" && a.is_default));
+        assert!(list.iter().any(|a| a.desktop_id == "gimp.desktop" && a.handles_mime));
+
+        // Updating default must update x-cinnamon-mimeapps.list as well as mimeapps.list.
         set_default_app_for_mime(d, "image/jpeg", "gimp.desktop").unwrap();
         assert_eq!(id(d, "image/jpeg").as_deref(), Some("gimp.desktop"));
     }

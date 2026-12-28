@@ -1445,7 +1445,8 @@ pub(super) fn home_trash_files_dir() -> Option<PathBuf> {
 /// Parses a `.trashinfo` file's contents into `(original_absolute_path, deletion_date)`.
 ///
 /// Relative `Path=` values are resolved against `topdir` (for mount-level trashes) or `home`
-/// (for the home trash). Any `..` component, empty path, or NUL byte is rejected.
+/// (for the home trash). Trailing spaces in `Path=` are preserved (only trailing `\r` is
+/// stripped). Empty paths, `/`, `.`, `..`, and NUL bytes are rejected.
 pub(super) fn parse_trashinfo(
     text: &str,
     topdir: Option<&Path>,
@@ -1456,22 +1457,23 @@ pub(super) fn parse_trashinfo(
     let mut deletion_date: Option<String> = None;
 
     for raw_line in text.lines() {
-        let line = raw_line.trim_start_matches('\u{feff}').trim();
-        if line.is_empty() || line.starts_with('#') {
+        let stripped = raw_line.trim_start_matches('\u{feff}').trim_end_matches('\r');
+        let trimmed = stripped.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_section = line == "[Trash Info]";
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_section = trimmed == "[Trash Info]";
             continue;
         }
         if !in_section {
             continue;
         }
-        if let Some(val) = line.strip_prefix("Path=") {
+        if let Some(val) = stripped.strip_prefix("Path=") {
             if raw_path.is_none() {
-                raw_path = Some(val.trim());
+                raw_path = Some(val);
             }
-        } else if let Some(val) = line.strip_prefix("DeletionDate=")
+        } else if let Some(val) = stripped.strip_prefix("DeletionDate=")
             && deletion_date.is_none()
         {
             let d = val.trim();
@@ -1483,14 +1485,14 @@ pub(super) fn parse_trashinfo(
 
     let encoded = raw_path.filter(|p| !p.is_empty())?;
     let decoded = decode(encoded);
-    if decoded.is_empty() || decoded.contains(&0) {
+    if decoded.is_empty()
+        || decoded.contains(&0)
+        || decoded.split(|&b| b == b'/').any(|seg| seg == b"." || seg == b"..")
+    {
         return None;
     }
     let path = PathBuf::from(OsString::from_vec(decoded));
-    if path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
+    if path == Path::new("/") {
         return None;
     }
     let resolved = if path.is_absolute() {
@@ -1500,7 +1502,7 @@ pub(super) fn parse_trashinfo(
     } else {
         return None;
     };
-    if !resolved.is_absolute() {
+    if !resolved.is_absolute() || resolved == Path::new("/") || resolved.file_name().is_none() {
         return None;
     }
     Some((resolved, deletion_date))
@@ -1573,23 +1575,37 @@ fn prune_dir_size(trash: &Path, name: &OsStr) {
     }
 }
 
+/// Validates a mount-level trash directory (`.Trash/$uid` or `.Trash-$uid`) and its `files`
+/// and `info` subdirectories without following symlinks: every one must be a real directory
+/// owned by `uid` and not writable by group/others (`mode & 0o022 == 0`).
+pub(super) fn validate_mount_trash_dir(trash: &Path, uid: u32) -> Option<(u64, u64)> {
+    let check_dir = |p: &Path| -> Option<(u64, u64)> {
+        let md = fs::symlink_metadata(p).ok()?;
+        if !md.is_dir() || md.uid() != uid || (md.mode() & 0o022) != 0 {
+            return None;
+        }
+        Some((md.dev(), md.ino()))
+    };
+    let root_id = check_dir(trash)?;
+    check_dir(&trash.join("files"))?;
+    check_dir(&trash.join("info"))?;
+    Some(root_id)
+}
+
 /// Discovers all existing user trash directories: `(trash_dir, optional_mount_topdir)`.
+/// Skips network filesystems so a hung share can never stall Trash discovery or the drives
+/// thread, and validates mount-level trashes strictly with `symlink_metadata`.
 fn discover_trash_dirs() -> Vec<(PathBuf, Option<PathBuf>)> {
     let mut out = Vec::new();
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
-    let mut push_if_valid = |dir: PathBuf, topdir: Option<PathBuf>| {
-        if let Ok(md) = fs::metadata(&dir)
-            && md.is_dir()
-            && seen.insert((md.dev(), md.ino()))
-        {
-            out.push((dir, topdir));
-        }
-    };
 
     if let Some(home_trash) =
         home_trash_dir(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
+        && let Ok(md) = fs::metadata(&home_trash)
+        && md.is_dir()
+        && seen.insert((md.dev(), md.ino()))
     {
-        push_if_valid(home_trash, None);
+        out.push((home_trash, None));
     }
 
     // SAFETY: getuid cannot fail.
@@ -1598,25 +1614,27 @@ fn discover_trash_dirs() -> Vec<(PathBuf, Option<PathBuf>)> {
     if let Ok(bytes) = fs::read("/proc/self/mountinfo") {
         let all = crate::drives::linux::parse_mountinfo(&bytes);
         for m in crate::drives::linux::visible_mounts(&all, home.as_deref()) {
+            // Never probe network mounts synchronously on the drives/trash thread.
+            if crate::drives::linux::is_network_fs(&m.fs_type) {
+                continue;
+            }
             let shared = m.mount_point.join(".Trash");
             if let Ok(md) = fs::symlink_metadata(&shared)
                 && md.is_dir()
                 && md.mode() & libc::S_ISVTX != 0
             {
                 let mine = shared.join(uid.to_string());
-                if let Ok(mmd) = fs::symlink_metadata(&mine)
-                    && mmd.is_dir()
-                    && mmd.uid() == uid
+                if let Some(id) = validate_mount_trash_dir(&mine, uid)
+                    && seen.insert(id)
                 {
-                    push_if_valid(mine, Some(m.mount_point.clone()));
+                    out.push((mine, Some(m.mount_point.clone())));
                 }
             }
             let own = m.mount_point.join(format!(".Trash-{uid}"));
-            if let Ok(omd) = fs::symlink_metadata(&own)
-                && omd.is_dir()
-                && omd.uid() == uid
+            if let Some(id) = validate_mount_trash_dir(&own, uid)
+                && seen.insert(id)
             {
-                push_if_valid(own, Some(m.mount_point));
+                out.push((own, Some(m.mount_point)));
             }
         }
     }
@@ -1709,33 +1727,82 @@ pub(super) fn trash_summary() -> TrashSummary {
     }
 }
 
+/// Atomic no-replace rename for restore. Uses `renameat2(RENAME_NOREPLACE)`. When the
+/// filesystem returns `EINVAL`/`ENOSYS` (no `RENAME_NOREPLACE`), falls back to atomic
+/// `linkat` + `unlink` for non-directories, and fails closed if neither atomic primitive is
+/// supported (never racing a non-atomic `stat` + `rename` that could clobber a user file).
+fn rename_noreplace_strict(from: &Path, to: &Path, is_dir: bool) -> io::Result<()> {
+    let a = cstring(from.as_os_str().as_bytes())?;
+    let b = cstring(to.as_os_str().as_bytes())?;
+    // SAFETY: valid NUL-terminated paths.
+    let r = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            a.as_ptr(),
+            libc::AT_FDCWD,
+            b.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if r == 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::EINVAL | libc::ENOSYS) => {
+            if !is_dir {
+                // SAFETY: linkat fails atomically with EEXIST if `to` already exists and does
+                // not follow symlinks when flags == 0.
+                if unsafe { libc::linkat(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), 0) }
+                    == 0
+                {
+                    let _ = fs::remove_file(from);
+                    return Ok(());
+                }
+                let le = io::Error::last_os_error();
+                if le.raw_os_error() == Some(libc::EEXIST) {
+                    return Err(le);
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this filesystem does not support atomic no-replace restore",
+            ))
+        }
+        _ => Err(e),
+    }
+}
+
 /// Restores `entry` to `destination` safely:
-/// 1. Validates `destination` is absolute with no `..` components.
+/// 1. Validates `destination` is absolute with no `..` or `.` components and is not `/`.
 /// 2. Checks that `destination` does not already exist (`symlink_metadata`).
 /// 3. Creates missing parent directories safely.
-/// 4. Moves the trashed payload using `rename_noreplace` (`renameat2(RENAME_NOREPLACE)`).
+/// 4. Moves the trashed payload using [`rename_noreplace_strict`].
 /// 5. Removes `.trashinfo` and updates `directorysizes` only after the move succeeds.
 pub(super) fn restore_trash_entry_to(
     entry: &TrashEntry,
     destination: &Path,
 ) -> WinResult<RestoreOutcome> {
     if !destination.is_absolute()
-        || destination
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || destination == Path::new("/")
+        || destination.file_name().is_none()
+        || destination.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
     {
         return Err(WinError::Invalid(format!(
             "cannot restore to unsafe path {}",
             destination.display()
         )));
     }
-    if fs::symlink_metadata(&entry.trashed_path).is_err() {
-        return Err(WinError::Io {
-            op: "restore from Trash",
-            path: entry.trashed_path.clone(),
-            source: io::Error::new(io::ErrorKind::NotFound, "trashed item no longer exists"),
-        });
-    }
+    let md = fs::symlink_metadata(&entry.trashed_path).map_err(|_| WinError::Io {
+        op: "restore from Trash",
+        path: entry.trashed_path.clone(),
+        source: io::Error::new(io::ErrorKind::NotFound, "trashed item no longer exists"),
+    })?;
     if fs::symlink_metadata(destination).is_ok() {
         return Ok(RestoreOutcome::Conflict(destination.to_path_buf()));
     }
@@ -1749,7 +1816,7 @@ pub(super) fn restore_trash_entry_to(
             source,
         })?;
     }
-    match rename_noreplace(&entry.trashed_path, destination) {
+    match rename_noreplace_strict(&entry.trashed_path, destination, md.is_dir()) {
         Ok(()) => {
             let _ = fs::remove_file(&entry.info_path);
             if entry.is_dir
@@ -1799,6 +1866,10 @@ pub(super) fn delete_trash_entry_permanently(entry: &TrashEntry) -> WinResult<()
 }
 
 /// Empties all entries in `trashes` permanently. Testable against temp trash dirs.
+///
+/// Only removes each deleted entry's own `.trashinfo` and `directorysizes` line, plus any
+/// orphaned `.trashinfo` whose matching `files/<stem>` is confirmed absent (`NotFound`), so
+/// items concurrently trashed by another process are never orphaned.
 pub(super) fn empty_trash_in(
     trashes: &[(PathBuf, Option<PathBuf>)],
     home: Option<&Path>,
@@ -1814,6 +1885,11 @@ pub(super) fn empty_trash_in(
         );
         if outcome.gone {
             let _ = fs::remove_file(&entry.info_path);
+            if entry.is_dir
+                && let Some(trash_name) = entry.trashed_path.file_name()
+            {
+                prune_dir_size(&entry.trash_dir, trash_name);
+            }
             report.done.push(entry.trashed_path.clone());
         } else {
             let why = outcome
@@ -1822,12 +1898,22 @@ pub(super) fn empty_trash_in(
             report.failed.push((entry.trashed_path.clone(), why));
         }
     }
-    // Also clean orphan files/infos/directorysizes in trashes that had no failures.
-    if report.failed.is_empty() {
-        for (trash_dir, _) in trashes {
-            let _ = fs::remove_file(trash_dir.join("directorysizes"));
-            if let Ok(rd) = fs::read_dir(trash_dir.join("info")) {
-                for ent in rd.flatten() {
+    // Remove only orphan `.trashinfo` files whose matching payload in `files/` is confirmed gone.
+    for (trash_dir, _) in trashes {
+        let info_dir = trash_dir.join("info");
+        let files_dir = trash_dir.join("files");
+        if let Ok(rd) = fs::read_dir(&info_dir) {
+            for ent in rd.flatten() {
+                let fname = ent.file_name();
+                let Some(stem) = fname.as_bytes().strip_suffix(b".trashinfo") else {
+                    continue;
+                };
+                if stem.is_empty() {
+                    continue;
+                }
+                let payload = files_dir.join(OsString::from_vec(stem.to_vec()));
+                if matches!(fs::symlink_metadata(&payload), Err(e) if e.kind() == io::ErrorKind::NotFound)
+                {
                     let _ = fs::remove_file(ent.path());
                 }
             }
@@ -2977,10 +3063,18 @@ mod tests {
         let (p, _) = parse_trashinfo(rel, Some(Path::new("/mnt/disk")), None).unwrap();
         assert_eq!(p, PathBuf::from("/mnt/disk/Photos/IMG 01.CR3"));
 
-        // Reject missing header, missing path, `..` traversal, and NUL bytes.
+        // Trailing spaces in Path= are preserved (not trimmed).
+        let spaced = "[Trash Info]\nPath=/home/u/trailing \nDeletionDate=2026-12-28T10:00:00\n";
+        let (p, _) = parse_trashinfo(spaced, None, Some(Path::new("/home/u"))).unwrap();
+        assert_eq!(p, PathBuf::from("/home/u/trailing "));
+
+        // Reject missing header, missing path, `/`, `.`, `..` traversal, and NUL bytes.
         for bad in [
             "Path=/tmp/a\n",
             "[Trash Info]\nDeletionDate=2026-12-28T10:00:00\n",
+            "[Trash Info]\nPath=/\n",
+            "[Trash Info]\nPath=.\n",
+            "[Trash Info]\nPath=/home/u/./x\n",
             "[Trash Info]\nPath=/home/u/../etc/passwd\n",
             "[Trash Info]\nPath=/tmp/a%00b\n",
         ] {
@@ -2989,6 +3083,64 @@ mod tests {
                 "{bad:?} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn validate_mount_trash_dir_rejects_symlinks_and_group_writable_dirs() {
+        let fx = Fixture::new();
+        let me = uid();
+        let good = fx.root().join(".Trash-good");
+        fs::create_dir_all(good.join("files")).unwrap();
+        fs::create_dir_all(good.join("info")).unwrap();
+        fs::set_permissions(&good, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(good.join("files"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(good.join("info"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(validate_mount_trash_dir(&good, me).is_some());
+
+        // Group-writable files/ dir must be rejected.
+        fs::set_permissions(good.join("files"), fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(validate_mount_trash_dir(&good, me).is_none());
+        fs::set_permissions(good.join("files"), fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Planted symlink at info/ must be rejected.
+        let target = fx.root().join("real-info");
+        fs::create_dir_all(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir(good.join("info")).unwrap();
+        symlink(&target, good.join("info")).unwrap();
+        assert!(validate_mount_trash_dir(&good, me).is_none());
+    }
+
+    #[test]
+    fn empty_trash_preserves_skipped_unparseable_payload_info_and_prunes_directorysizes() {
+        let fx = Fixture::new();
+        fx.file("dir1/a.bin", b"123");
+        let dir1 = fx.root().join("dir1");
+        assert!(recycle(&fx.env(), std::slice::from_ref(&dir1)).failed.is_empty());
+
+        // Simulate a concurrently-created/unlisted entry whose payload still sits in files/
+        // with an unparseable or in-progress .trashinfo.
+        let keep_payload = fx.trash().join("files/concurrent.txt");
+        let keep_info = fx.trash().join("info/concurrent.txt.trashinfo");
+        fs::write(&keep_payload, b"keep-me").unwrap();
+        fs::write(&keep_info, b"incomplete").unwrap();
+
+        // Also plant an orphan .trashinfo whose payload is gone.
+        let orphan_info = fx.trash().join("info/orphan.txt.trashinfo");
+        fs::write(&orphan_info, b"[Trash Info]\nPath=/tmp/orphan\n").unwrap();
+
+        let trashes = vec![(fx.trash(), None)];
+        let emptied = empty_trash_in(&trashes, Some(fx.root()));
+        assert_eq!(emptied.done.len(), 1);
+        assert!(emptied.failed.is_empty());
+        // Concurrent payload and its info file must NOT be wiped.
+        assert!(keep_payload.exists());
+        assert!(keep_info.exists());
+        // Orphan info whose payload is absent IS cleaned up.
+        assert!(!orphan_info.exists());
+        // directorysizes entry for dir1 was pruned cleanly.
+        let sizes = fs::read_to_string(fx.trash().join("directorysizes")).unwrap_or_default();
+        assert!(!sizes.contains("dir1"), "{sizes}");
     }
 
     #[test]
@@ -3045,7 +3197,7 @@ mod tests {
         assert_eq!(fs::read(&alt).unwrap(), b"original-doc");
         assert!(!doc.info_path.exists());
 
-        // Empty the remaining trashed folder -> gone + directorysizes cleaned.
+        // Empty the remaining trashed folder -> gone + directorysizes pruned.
         let left = list_trash_in(&trashes, Some(fx.root()));
         assert_eq!(left.len(), 1);
         assert!(left[0].is_dir);
@@ -3053,6 +3205,7 @@ mod tests {
         assert_eq!(emptied.done.len(), 1);
         assert!(emptied.failed.is_empty());
         assert!(list_trash_in(&trashes, Some(fx.root())).is_empty());
-        assert!(!fx.trash().join("directorysizes").exists());
+        let sizes = fs::read_to_string(fx.trash().join("directorysizes")).unwrap_or_default();
+        assert!(sizes.trim().is_empty(), "{sizes}");
     }
 }

@@ -390,8 +390,10 @@ pub struct NetworkState {
     pub dialog: Option<AddDialog>,
     pub connect_dialog: Option<ConnectServerDialog>,
     pub credentials_dialog: Option<CredentialsDialog>,
-    mount_tx: Sender<Result<forge_win::network::MountOutcome, String>>,
-    mount_rx: Receiver<Result<forge_win::network::MountOutcome, String>>,
+    mount_request_id: u64,
+    active_mount_request: Option<u64>,
+    mount_tx: Sender<(u64, Result<forge_win::network::MountOutcome, String>)>,
+    mount_rx: Receiver<(u64, Result<forge_win::network::MountOutcome, String>)>,
     connector: Connector,
 }
 
@@ -403,6 +405,8 @@ impl NetworkState {
             dialog: None,
             connect_dialog: None,
             credentials_dialog: None,
+            mount_request_id: 0,
+            active_mount_request: None,
             mount_tx,
             mount_rx,
             connector: Connector::new(connect_with_windows, Some(repaint)),
@@ -483,7 +487,11 @@ pub fn entries(app: &ZxrawApp) -> Vec<Entry> {
         } else {
             d.label.clone()
         };
-        let share = d.remote.as_deref().and_then(netpath::share_root);
+        let share = d
+            .remote
+            .as_deref()
+            .and_then(netpath::share_root)
+            .or_else(|| d.mount_uri.as_deref().map(PathBuf::from));
         out.push(Entry {
             path: d.root.clone(),
             label,
@@ -525,7 +533,12 @@ pub fn tick(app: &mut ZxrawApp, ctx: &egui::Context) {
     }
 
     // Drain async Linux "Connect to Server" / credential mount results.
-    while let Ok(res) = app.sidebar.network.mount_rx.try_recv() {
+    while let Ok((req_id, res)) = app.sidebar.network.mount_rx.try_recv() {
+        // Ignore stale completions from cancelled or superseded requests.
+        if app.sidebar.network.active_mount_request != Some(req_id) {
+            continue;
+        }
+        app.sidebar.network.active_mount_request = None;
         if let Some(d) = app.sidebar.network.connect_dialog.as_mut() {
             d.connecting = false;
         }
@@ -608,6 +621,9 @@ pub fn open_connect_server_dialog(app: &mut ZxrawApp) {
 }
 
 fn start_mount_uri(app: &mut ZxrawApp, uri: String, ctx: &egui::Context) {
+    app.sidebar.network.mount_request_id = app.sidebar.network.mount_request_id.wrapping_add(1);
+    let req_id = app.sidebar.network.mount_request_id;
+    app.sidebar.network.active_mount_request = Some(req_id);
     let tx = app.sidebar.network.mount_tx.clone();
     let repaint = ctx.clone();
     let _ = std::thread::Builder::new()
@@ -617,7 +633,7 @@ fn start_mount_uri(app: &mut ZxrawApp, uri: String, ctx: &egui::Context) {
                 forge_win::WinError::Api { message, .. } => message,
                 other => other.to_string(),
             });
-            let _ = tx.send(result);
+            let _ = tx.send((req_id, result));
             repaint.request_repaint();
         });
 }
@@ -628,6 +644,9 @@ fn start_mount_with_credentials(
     creds: forge_win::network::MountCredentials,
     ctx: &egui::Context,
 ) {
+    app.sidebar.network.mount_request_id = app.sidebar.network.mount_request_id.wrapping_add(1);
+    let req_id = app.sidebar.network.mount_request_id;
+    app.sidebar.network.active_mount_request = Some(req_id);
     let tx = app.sidebar.network.mount_tx.clone();
     let repaint = ctx.clone();
     let _ = std::thread::Builder::new()
@@ -638,7 +657,7 @@ fn start_mount_with_credentials(
                     forge_win::WinError::Api { message, .. } => message,
                     other => other.to_string(),
                 });
-            let _ = tx.send(result);
+            let _ = tx.send((req_id, result));
             repaint.request_repaint();
         });
 }
@@ -1179,6 +1198,7 @@ fn connect_server_dialog(app: &mut ZxrawApp, ctx: &egui::Context) {
     if let Some(uri) = connect_uri {
         start_mount_uri(app, uri, ctx);
     } else if cancel || resp.should_close() {
+        app.sidebar.network.active_mount_request = None;
         app.sidebar.network.connect_dialog = None;
     }
 }
@@ -1272,6 +1292,7 @@ fn credentials_dialog(app: &mut ZxrawApp, ctx: &egui::Context) {
             start_mount_with_credentials(app, uri, creds, ctx);
         }
     } else if cancel || resp.should_close() {
+        app.sidebar.network.active_mount_request = None;
         app.sidebar.network.credentials_dialog = None;
     }
 }

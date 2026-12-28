@@ -851,14 +851,24 @@ pub(crate) mod linux {
         "xterm",
     ];
 
-    /// Parses a `gsettings get ...` quoted string like `'kitty'` or `'/usr/bin/alacritty'`.
+    /// Parses a `gsettings get ...` quoted string like `'kitty'` or `"'/opt/My Term/term' --flag"`,
+    /// respecting single or double quotes around paths containing spaces.
     pub(crate) fn parse_gsettings_exec(stdout: &str) -> Option<String> {
-        let token = stdout
-            .trim()
-            .trim_matches('\'')
-            .trim_matches('"')
-            .split_whitespace()
-            .next()?;
+        let mut s = stdout.trim();
+        // Strip outer gsettings GVariant string quotes (`'...'`).
+        if let Some(inner) = s.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
+            s = inner.trim();
+        }
+        if s.is_empty() {
+            return None;
+        }
+        let token = if let Some(rest) = s.strip_prefix('"') {
+            rest.split_once('"').map_or(rest, |(head, _)| head)
+        } else if let Some(rest) = s.strip_prefix('\'') {
+            rest.split_once('\'').map_or(rest, |(head, _)| head)
+        } else {
+            s.split_whitespace().next().unwrap_or("")
+        };
         (!token.is_empty() && !token.chars().any(char::is_control)).then(|| token.to_string())
     }
 
@@ -883,15 +893,20 @@ pub(crate) mod linux {
         None
     }
 
+    fn is_executable_file(p: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).is_ok_and(|md| md.is_file() && (md.permissions().mode() & 0o111) != 0)
+    }
+
     fn resolve_program_in(name: &str, path_dirs: &[PathBuf]) -> Option<PathBuf> {
         let p = Path::new(name);
         if p.is_absolute() {
-            return p.is_file().then(|| p.to_path_buf());
+            return is_executable_file(p).then(|| p.to_path_buf());
         }
         path_dirs
             .iter()
             .map(|d| d.join(name))
-            .find(|cand| cand.is_file())
+            .find(|cand| is_executable_file(cand))
     }
 
     /// Selects the terminal emulator executable from `$TERMINAL`, desktop `gsettings`, or
@@ -902,8 +917,8 @@ pub(crate) mod linux {
         path_dirs: &[PathBuf],
     ) -> Option<PathBuf> {
         for cand in [env_terminal, desktop_default].into_iter().flatten() {
-            if let Some(word) = cand.split_whitespace().next().filter(|w| !w.is_empty())
-                && let Some(found) = resolve_program_in(word, path_dirs)
+            if let Some(word) = parse_gsettings_exec(cand)
+                && let Some(found) = resolve_program_in(&word, path_dirs)
             {
                 return Some(found);
             }
@@ -911,6 +926,78 @@ pub(crate) mod linux {
         LINUX_TERMINALS
             .iter()
             .find_map(|name| resolve_program_in(name, path_dirs))
+    }
+
+    /// Detects the user's preferred Linux terminal emulator executable.
+    fn detect_linux_terminal() -> Option<PathBuf> {
+        let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|p| {
+                std::env::split_paths(&p)
+                    .filter(|d| d.is_absolute())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let env_term = std::env::var("TERMINAL").ok();
+        let desktop_term = if env_term.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            None
+        } else {
+            gsettings_terminal()
+        };
+        select_terminal_in(env_term.as_deref(), desktop_term.as_deref(), &path_dirs)
+    }
+
+    /// Launches `program` with `args` inside the user's Linux terminal emulator (for
+    /// `Terminal=true` `.desktop` entries), never through a shell.
+    pub(crate) fn open_command_in_terminal(
+        dir: Option<&Path>,
+        program: &str,
+        args: &[std::ffi::OsString],
+    ) -> Result<()> {
+        use std::ffi::OsString;
+        let Some(exe) = detect_linux_terminal() else {
+            return Err(WinError::Invalid(
+                "No terminal emulator found to run this terminal application.".into(),
+            ));
+        };
+        let resolved = std::fs::canonicalize(&exe).ok();
+        let base = resolved
+            .as_deref()
+            .or(Some(exe.as_path()))
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let base = base.split('.').next().unwrap_or(&base);
+
+        let mut term_args: Vec<OsString> = Vec::new();
+        if let Some(d) = dir {
+            term_args.extend(terminal_dir_args(base, d));
+        }
+        match base {
+            "gnome-terminal" | "ptyxis" | "kgx" | "wezterm" => {
+                if base == "wezterm" && term_args.is_empty() {
+                    term_args.push(OsString::from("start"));
+                }
+                term_args.push(OsString::from("--"));
+            }
+            "kitty" | "foot" => {}
+            _ => term_args.push(OsString::from("-e")),
+        }
+        term_args.push(OsString::from(program));
+        term_args.extend(args.iter().cloned());
+
+        let mut cmd = Command::new(&exe);
+        cmd.args(&term_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(d) = dir {
+            cmd.current_dir(d);
+        }
+        let child = cmd
+            .spawn()
+            .map_err(|source| io_error("open terminal", &exe, source))?;
+        reap(child, "terminal-app");
+        Ok(())
     }
 
     /// Builds working-directory argument vectors for known Linux terminal emulators.
@@ -956,24 +1043,7 @@ pub(crate) mod linux {
                 io::Error::new(io::ErrorKind::NotFound, "folder does not exist"),
             ));
         }
-        let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
-            .map(|p| {
-                std::env::split_paths(&p)
-                    .filter(|d| d.is_absolute())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let env_term = std::env::var("TERMINAL").ok();
-        let desktop_term = if env_term.as_deref().is_some_and(|t| !t.trim().is_empty()) {
-            None
-        } else {
-            gsettings_terminal()
-        };
-        let Some(exe) = select_terminal_in(
-            env_term.as_deref(),
-            desktop_term.as_deref(),
-            &path_dirs,
-        ) else {
+        let Some(exe) = detect_linux_terminal() else {
             return Err(WinError::Invalid(
                 "No terminal emulator found. Set TERMINAL or install kitty, alacritty, ghostty, \
                  gnome-terminal, konsole, xfce4-terminal or xterm."
@@ -1270,15 +1340,31 @@ pub(crate) mod linux {
 
         #[test]
         fn terminal_selection_respects_env_then_gsettings_then_path_fallbacks() {
+            use std::os::unix::fs::PermissionsExt;
             let d = tempfile::tempdir().unwrap();
             let bin = d.path();
-            std::fs::write(bin.join("alacritty"), b"").unwrap();
-            std::fs::write(bin.join("kitty"), b"").unwrap();
-            std::fs::write(bin.join("foot"), b"").unwrap();
+            for name in ["alacritty", "kitty", "foot"] {
+                let p = bin.join(name);
+                std::fs::write(&p, b"").unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            // A non-executable file named `ghostty` must be ignored.
+            std::fs::write(bin.join("ghostty"), b"").unwrap();
+            std::fs::set_permissions(bin.join("ghostty"), std::fs::Permissions::from_mode(0o644))
+                .unwrap();
 
             assert_eq!(parse_gsettings_exec("'kitty'\n"), Some("kitty".into()));
+            assert_eq!(
+                parse_gsettings_exec("'\"/opt/My Term/term\" --flag'\n"),
+                Some("/opt/My Term/term".into())
+            );
             assert_eq!(parse_gsettings_exec("''\n"), None);
 
+            // Non-executable ghostty is skipped; kitty is chosen from fallback order.
+            assert_eq!(
+                select_terminal_in(None, None, &[bin.to_path_buf()]),
+                Some(bin.join("kitty"))
+            );
             // Cinnamon/GNOME gsettings default beats fallback order.
             assert_eq!(
                 select_terminal_in(None, Some("foot"), &[bin.to_path_buf()]),
