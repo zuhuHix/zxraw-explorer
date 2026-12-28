@@ -16,25 +16,31 @@
 //! Metadata extraction is not done here; see `Db::upsert_image_meta` /
 //! `Db::upsert_video_meta` and `Db::files_needing_meta`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use forge_core::model::EntryKind;
+use forge_core::model::{EntryKind, ext_of_name};
 use forge_jobs::{CancelToken, Progress};
 use rusqlite::{Transaction, params};
 use serde::Serialize;
 
 use crate::error::{DbError, Result};
 use crate::files::{
-    NewFile, VolumeCache, VolumeId, VolumeInfo, mark_subtree_missing_tx, next_scan_id_tx,
+    NewFile, PreparedFile, VolumeCache, VolumeId, VolumeInfo, bulk_insert_fresh_tx,
+    bulk_upsert_prepared_tx, entry_kind_from_str, mark_subtree_missing_tx, next_scan_id_tx,
     normalize_dir, subtree_bounds, system_time_ms, upsert_files_tx, upsert_volume_tx,
 };
-use crate::settings::{IndexRoot, ScanStatus};
+use crate::settings::{Exclusions, IndexRoot, ScanStatus};
 use crate::{Db, now_ms, path_key, path_str};
 
 pub const DEFAULT_BATCH: usize = 2_000;
+/// Maximum present rows under a root for the lock-free in-memory diff fast path.
+const MAX_DIFF_ROWS: usize = 500_000;
+/// Maximum directories scanned in parallel per wave.
+const PARALLEL_WAVE_DIRS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum IndexOutcome {
@@ -181,6 +187,17 @@ impl<'a> Indexer<'a> {
             return f();
         }
         now_ms()
+    }
+
+    fn has_test_faults(&self) -> bool {
+        #[cfg(test)]
+        {
+            !self.fail_read_dirs.is_empty() || !self.fail_metadata_paths.is_empty()
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
     }
 
     fn read_dir(&self, dir: &Path) -> std::io::Result<fs::ReadDir> {
@@ -346,6 +363,113 @@ impl<'a> Indexer<'a> {
         }
 
         let mut last_error: Option<String> = None;
+
+        // Fast paths when starting a non-resumed pass with normal batch size and no injected test faults.
+        if !resumed && self.batch_size >= 500 && !self.has_test_faults() {
+            let (lo, hi) = subtree_bounds(&root_s);
+            let existing_in_root: usize = self.db.with_conn(|c| {
+                let n: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM files
+                     WHERE present = 1 AND (path = ?1 OR (path >= ?2 AND path < ?3))",
+                    params![root_s, lo, hi],
+                    |r| r.get(0),
+                )?;
+                Ok(n.max(0) as usize)
+            })?;
+
+            if existing_in_root == 0 {
+                // Fresh-root fast path: parallel wave walk + PreparedFile off the DB lock.
+                // If the entire `files` table is empty, temporarily drop secondary indexes &
+                // triggers and bulk-rebuild them once at the end (RAII guard restores even on
+                // cancel/error/panic).
+                let table_empty: bool = self.db.with_conn(|c| {
+                    let has_any: i64 =
+                        c.query_row("SELECT EXISTS(SELECT 1 FROM files LIMIT 1)", [], |r| r.get(0))?;
+                    Ok(has_any == 0)
+                })?;
+                let bulk_guard = if table_empty {
+                    Some(BulkIndexGuard::enter(self.db)?)
+                } else {
+                    None
+                };
+                if table_empty && self.on_batch.is_none() {
+                    let root_prepared = batch.drain(..).map(prepared_from_new_file).collect();
+                    let res = self.run_bulk_fresh_oneshot(
+                        root.id,
+                        &root_path,
+                        scan_id,
+                        volume,
+                        &exclusions,
+                        root_prepared,
+                        &mut report,
+                        &mut last_error,
+                    );
+                    let name_idx_data = match res {
+                        Ok(data) => {
+                            if let Some(guard) = bulk_guard {
+                                guard.finish()?;
+                            }
+                            data
+                        }
+                        Err(e) => {
+                            if let Some(guard) = bulk_guard {
+                                let _ = guard.finish();
+                            }
+                            return Err(e);
+                        }
+                    };
+                    if let Some((buf, offsets, ids)) = name_idx_data {
+                        self.db.refresh_name_index_after_bulk(buf, offsets, ids)?;
+                    }
+                    return Ok(report);
+                }
+                let flush_threshold = if self.on_batch.is_some() {
+                    self.batch_size
+                } else {
+                    self.batch_size.max(16_384)
+                };
+                let mut prep_batch: Vec<PreparedFile> = Vec::with_capacity(flush_threshold);
+                // Convert initial root entry from `batch`.
+                for f in batch.drain(..) {
+                    prep_batch.push(prepared_from_new_file(f));
+                }
+                let res = self.run_parallel_fresh(
+                    root.id,
+                    &root_s,
+                    scan_id,
+                    volume,
+                    &exclusions,
+                    &mut stack,
+                    &mut prep_batch,
+                    flush_threshold,
+                    table_empty,
+                    &mut report,
+                    &mut last_error,
+                );
+                if let Some(guard) = bulk_guard {
+                    guard.finish()?;
+                }
+                res?;
+                return Ok(report);
+            } else if existing_in_root <= MAX_DIFF_ROWS {
+                // Unchanged/incremental re-index fast path: load existing present rows once,
+                // diff in parallel lock-free, write ONLY changed/new rows, and sweep unseen IDs.
+                batch.clear();
+                return self.run_parallel_diff(
+                    root.id,
+                    &root_s,
+                    &root_path,
+                    &root_md,
+                    scan_id,
+                    volume,
+                    &exclusions,
+                    existing_in_root,
+                    &mut report,
+                    &mut last_error,
+                );
+            }
+        }
+
         let mut items_since_check = 0usize;
 
         while let Some(dir) = stack.pop() {
@@ -549,6 +673,9 @@ impl<'a> Indexer<'a> {
                 status,
             )
         })?;
+        if rows > 0 {
+            self.db.bump_files_gen();
+        }
         batch.clear();
         report.items += rows as u64;
         if let Some(hook) = self.on_batch.as_mut() {
@@ -559,6 +686,712 @@ impl<'a> Indexer<'a> {
                 pending_dirs: pending.len(),
             });
         }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flush_prepared(
+        &mut self,
+        root_id: i64,
+        scan_id: i64,
+        volume: VolumeId,
+        batch: &mut Vec<PreparedFile>,
+        pending: &[PathBuf],
+        fresh_empty: bool,
+        report: &mut RootReport,
+        last_error: &Option<String>,
+        status: ScanStatus,
+        unchanged_items: u64,
+    ) -> Result<()> {
+        let rows = batch.len();
+        let total_delta = rows as u64 + unchanged_items;
+        let pending_s = pending_json(pending);
+        let errors = report.errors as i64;
+        if rows > 0 || status != ScanStatus::Running || !pending.is_empty() {
+            self.db.with_tx(|tx| {
+                if !batch.is_empty() {
+                    bulk_upsert_prepared_tx(tx, batch, volume, scan_id, fresh_empty)?;
+                }
+                write_checkpoint(
+                    tx,
+                    root_id,
+                    &pending_s,
+                    total_delta as i64,
+                    errors,
+                    last_error,
+                    status,
+                )
+            })?;
+        }
+        if rows > 0 {
+            self.db.bump_files_gen();
+        }
+        batch.clear();
+        report.items += total_delta;
+        if let Some(hook) = self.on_batch.as_mut() {
+            hook(&BatchCommitted {
+                root_id,
+                rows: total_delta as usize,
+                items_total: report.items,
+                pending_dirs: pending.len(),
+            });
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn run_bulk_fresh_oneshot(
+        &mut self,
+        root_id: i64,
+        root_path: &Path,
+        scan_id: i64,
+        volume: VolumeId,
+        exclusions: &Exclusions,
+        mut initial_rows: Vec<PreparedFile>,
+        report: &mut RootReport,
+        last_error: &mut Option<String>,
+    ) -> Result<Option<(Vec<u8>, Vec<u32>, Vec<i64>)>> {
+        if self.cancel.is_cancelled() {
+            let count = initial_rows.len() as u64;
+            let pending_s = pending_json(std::slice::from_ref(&root_path.to_path_buf()));
+            self.db.with_tx(|tx| {
+                if !initial_rows.is_empty() {
+                    bulk_upsert_prepared_tx(tx, &initial_rows, volume, scan_id, true)?;
+                }
+                write_checkpoint(
+                    tx,
+                    root_id,
+                    &pending_s,
+                    count as i64,
+                    0,
+                    last_error,
+                    ScanStatus::Interrupted,
+                )
+            })?;
+            if !initial_rows.is_empty() {
+                self.db.bump_files_gen();
+            }
+            report.items += count;
+            report.outcome = IndexOutcome::Cancelled;
+            return Ok(None);
+        }
+        self.progress.set_current(path_str(root_path));
+        let threads = indexer_threads();
+        let walk = walk_tree_parallel(
+            root_path,
+            exclusions,
+            &self.cancel,
+            None,
+            volume,
+            threads,
+            &self.progress,
+        );
+        report.dirs += walk.dirs;
+        report.errors += walk.errors;
+        if walk.last_error.is_some() {
+            *last_error = walk.last_error;
+        }
+        let mut all_rows = Vec::with_capacity(initial_rows.len() + walk.rows.len());
+        all_rows.append(&mut initial_rows);
+        all_rows.extend(walk.rows);
+
+        if walk.cancelled || self.cancel.is_cancelled() {
+            if !all_rows.is_empty() {
+                all_rows.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+                all_rows.dedup_by(|a, b| a.path == b.path);
+            }
+            let count = all_rows.len() as u64;
+            let pending_s = pending_json(&walk.pending_dirs);
+            self.db.with_tx(|tx| {
+                if !all_rows.is_empty() {
+                    bulk_upsert_prepared_tx(tx, &all_rows, volume, scan_id, true)?;
+                }
+                write_checkpoint(
+                    tx,
+                    root_id,
+                    &pending_s,
+                    count as i64,
+                    report.errors as i64,
+                    last_error,
+                    ScanStatus::Interrupted,
+                )
+            })?;
+            if !all_rows.is_empty() {
+                self.db.bump_files_gen();
+            }
+            report.items += count;
+            report.outcome = IndexOutcome::Cancelled;
+            return Ok(None);
+        }
+
+        // Sort rows by `path` so SQLite's `UNIQUE(path)` B-tree sees sequential right-edge
+        // appends instead of random insertions across 200k+ entries.
+        all_rows.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        all_rows.dedup_by(|a, b| a.path == b.path);
+        let total = all_rows.len();
+
+        let mut name_buf = Vec::with_capacity(total.saturating_mul(24));
+        let mut name_offsets = Vec::with_capacity(total + 1);
+        let mut name_ids = Vec::with_capacity(total);
+
+        self.db.with_tx(|tx| {
+            bulk_insert_fresh_tx(
+                tx,
+                &all_rows,
+                volume,
+                scan_id,
+                1,
+                &mut name_buf,
+                &mut name_offsets,
+                &mut name_ids,
+            )?;
+            let now = now_ms();
+            tx.execute(
+                "UPDATE index_state SET status = 'complete', finished_at = ?2, updated_at = ?2,
+                     items_seen = ?3, errors = ?4, pending = '[]', last_error = ?5
+                 WHERE root_id = ?1",
+                params![
+                    root_id,
+                    now,
+                    total as i64,
+                    report.errors as i64,
+                    last_error.as_deref()
+                ],
+            )?;
+            tx.execute(
+                "UPDATE index_roots SET last_complete_at = ?2 WHERE id = ?1",
+                params![root_id, now],
+            )?;
+            Ok(())
+        })?;
+        name_offsets.push(name_buf.len() as u32);
+        report.items += total as u64;
+        report.marked_missing = 0;
+        let idx_data = if name_ids.len() == total {
+            Some((name_buf, name_offsets, name_ids))
+        } else {
+            None
+        };
+        Ok(idx_data)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_parallel_fresh(
+        &mut self,
+        root_id: i64,
+        root_s: &str,
+        scan_id: i64,
+        volume: VolumeId,
+        exclusions: &Exclusions,
+        stack: &mut Vec<PathBuf>,
+        prep_batch: &mut Vec<PreparedFile>,
+        flush_threshold: usize,
+        fresh_empty: bool,
+        report: &mut RootReport,
+        last_error: &mut Option<String>,
+    ) -> Result<()> {
+        let threads = indexer_threads();
+        while !stack.is_empty() {
+            if self.cancel.check().is_err() {
+                self.flush_prepared(
+                    root_id,
+                    scan_id,
+                    volume,
+                    prep_batch,
+                    stack,
+                    fresh_empty,
+                    report,
+                    last_error,
+                    ScanStatus::Interrupted,
+                    0,
+                )?;
+                report.outcome = IndexOutcome::Cancelled;
+                return Ok(());
+            }
+            let wave_len = stack.len().min(PARALLEL_WAVE_DIRS);
+            let split_at = stack.len() - wave_len;
+            let wave: Vec<PathBuf> = stack.drain(split_at..).collect();
+            if let Some(first) = wave.first() {
+                self.progress.set_current(path_str(first));
+            }
+            let results =
+                scan_dirs_parallel(&wave, exclusions, &self.cancel, None, volume, threads);
+            let mut cancelled_in_wave = false;
+            for (idx, res) in results.into_iter().enumerate() {
+                if res.cancelled {
+                    cancelled_in_wave = true;
+                }
+                if res.listed {
+                    report.dirs += 1;
+                }
+                if res.errors > 0 {
+                    report.errors += res.errors;
+                    for _ in 0..res.errors {
+                        self.progress.add_error();
+                    }
+                    if res.last_error.is_some() {
+                        *last_error = res.last_error;
+                    }
+                }
+                for (err_path, include_self) in res.error_paths {
+                    self.mark_entries_seen(&err_path, scan_id, include_self)?;
+                }
+                if res.cancelled {
+                    // Re-queue this cancelled directory so resume lists it completely.
+                    stack.push(wave[idx].clone());
+                    continue;
+                }
+                if !res.rows.is_empty() {
+                    self.progress.add_items(res.rows.len() as u64);
+                    prep_batch.extend(res.rows);
+                }
+                stack.extend(res.subdirs);
+            }
+            if cancelled_in_wave || self.cancel.check().is_err() {
+                self.flush_prepared(
+                    root_id,
+                    scan_id,
+                    volume,
+                    prep_batch,
+                    stack,
+                    fresh_empty,
+                    report,
+                    last_error,
+                    ScanStatus::Interrupted,
+                    0,
+                )?;
+                report.outcome = IndexOutcome::Cancelled;
+                return Ok(());
+            }
+            if prep_batch.len() >= flush_threshold {
+                self.flush_prepared(
+                    root_id,
+                    scan_id,
+                    volume,
+                    prep_batch,
+                    stack,
+                    fresh_empty,
+                    report,
+                    last_error,
+                    ScanStatus::Running,
+                    0,
+                )?;
+            }
+        }
+        self.flush_prepared(
+            root_id,
+            scan_id,
+            volume,
+            prep_batch,
+            &[],
+            fresh_empty,
+            report,
+            last_error,
+            ScanStatus::Running,
+            0,
+        )?;
+
+        let marked = self.db.with_tx(|tx| {
+            let n = if fresh_empty {
+                0
+            } else {
+                let (lo, hi) = subtree_bounds(root_s);
+                tx.execute(
+                    "UPDATE files SET present = 0
+                     WHERE present = 1 AND (path = ?1 OR (path >= ?2 AND path < ?3))
+                       AND seen_scan IS NOT ?4 AND indexed_at < ?4",
+                    params![root_s, lo, hi, scan_id],
+                )? as u64
+            };
+            let now = now_ms();
+            tx.execute(
+                "UPDATE index_state SET status = 'complete', finished_at = ?2, updated_at = ?2,
+                     pending = '[]', last_error = ?3 WHERE root_id = ?1",
+                params![root_id, now, last_error.as_deref()],
+            )?;
+            tx.execute(
+                "UPDATE index_roots SET last_complete_at = ?2 WHERE id = ?1",
+                params![root_id, now],
+            )?;
+            Ok(n)
+        })?;
+        report.marked_missing = marked;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_parallel_diff(
+        &mut self,
+        root_id: i64,
+        root_s: &str,
+        root_path: &Path,
+        root_md: &fs::Metadata,
+        scan_id: i64,
+        volume: VolumeId,
+        exclusions: &Exclusions,
+        expected_rows: usize,
+        report: &mut RootReport,
+        last_error: &mut Option<String>,
+    ) -> Result<RootReport> {
+        let (lo, hi) = subtree_bounds(root_s);
+        let existing: HashMap<String, ExistingRow> = self.db.with_conn(|c| {
+            let mut st = c.prepare(
+                "SELECT id, path, volume_id, kind, size, mtime, ctime FROM files
+                 WHERE present = 1 AND (path = ?1 OR (path >= ?2 AND path < ?3))",
+            )?;
+            let mut map = HashMap::with_capacity(expected_rows);
+            let mut rows = st.query(params![root_s, lo, hi])?;
+            while let Some(r) = rows.next()? {
+                let id: i64 = r.get(0)?;
+                let path: String = r.get(1)?;
+                let volume_id: i64 = r.get(2)?;
+                let kind = entry_kind_from_str(r.get_ref(3)?.as_str().map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        3,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?);
+                let size: i64 = r.get(4)?;
+                let mtime: Option<i64> = r.get(5)?;
+                let ctime: Option<i64> = r.get(6)?;
+                #[cfg(windows)]
+                let (key, row) = {
+                    let key = path_key(&path);
+                    (
+                        key,
+                        ExistingRow {
+                            id,
+                            exact_path: path,
+                            volume_id,
+                            kind,
+                            size: size.max(0) as u64,
+                            mtime,
+                            ctime,
+                            seen: AtomicBool::new(false),
+                        },
+                    )
+                };
+                #[cfg(not(windows))]
+                let (key, row) = (
+                    path,
+                    ExistingRow {
+                        id,
+                        volume_id,
+                        kind,
+                        size: size.max(0) as u64,
+                        mtime,
+                        ctime,
+                        seen: AtomicBool::new(false),
+                    },
+                );
+                map.insert(key, row);
+            }
+            Ok(map)
+        })?;
+
+        // Keep `pending` empty in DB while running in diff mode so a hard crash never
+        // resumes with un-stamped `seen_scan` rows; clean cancel stamps seen rows and saves
+        // `pending` below.
+        self.db.with_conn(|c| {
+            c.execute(
+                "UPDATE index_state SET pending = '[]' WHERE root_id = ?1",
+                [root_id],
+            )?;
+            Ok(())
+        })?;
+
+        let mut changed: Vec<PreparedFile> = Vec::new();
+        let mut pending_unchanged: u64 = 0;
+
+        // Check root row itself against `existing`.
+        let root_mtime = root_md.modified().ok().map(system_time_ms);
+        let root_ctime = root_md.created().ok().map(system_time_ms);
+        let root_key = path_key(root_s);
+        let root_unchanged = existing.get(&root_key).is_some_and(|row| {
+            row.seen.store(true, Ordering::Relaxed);
+            row.matches(root_s, volume, EntryKind::Dir, 0, root_mtime, root_ctime)
+        });
+        if root_unchanged {
+            pending_unchanged += 1;
+        } else {
+            let name = root_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| root_s.to_string());
+            let parent = root_path.parent().map(path_str).unwrap_or_default();
+            changed.push(PreparedFile::new(
+                root_s.to_string(),
+                parent,
+                name,
+                EntryKind::Dir,
+                0,
+                root_mtime,
+                root_ctime,
+            ));
+        }
+
+        let threads = indexer_threads();
+        if self.on_batch.is_none() {
+            if self.cancel.is_cancelled() {
+                self.cancel_diff_pass(
+                    root_id,
+                    scan_id,
+                    volume,
+                    &existing,
+                    &mut changed,
+                    pending_unchanged,
+                    std::slice::from_ref(&root_path.to_path_buf()),
+                    report,
+                    last_error,
+                )?;
+                return Ok(report.clone());
+            }
+            self.progress.set_current(path_str(root_path));
+            let walk = walk_tree_parallel(
+                root_path,
+                exclusions,
+                &self.cancel,
+                Some(&existing),
+                volume,
+                threads,
+                &self.progress,
+            );
+            report.dirs += walk.dirs;
+            report.errors += walk.errors;
+            if walk.last_error.is_some() {
+                *last_error = walk.last_error;
+            }
+            for (err_path, include_self) in walk.error_paths {
+                mark_existing_subtree_seen(&existing, &err_path, include_self);
+            }
+            pending_unchanged += walk.unchanged;
+            changed.extend(walk.rows);
+            if walk.cancelled || self.cancel.is_cancelled() {
+                self.cancel_diff_pass(
+                    root_id,
+                    scan_id,
+                    volume,
+                    &existing,
+                    &mut changed,
+                    pending_unchanged,
+                    &walk.pending_dirs,
+                    report,
+                    last_error,
+                )?;
+                return Ok(report.clone());
+            }
+        } else {
+            let mut stack = vec![root_path.to_path_buf()];
+            let flush_threshold = self.batch_size;
+
+            while !stack.is_empty() {
+                if self.cancel.check().is_err() {
+                    self.cancel_diff_pass(
+                        root_id,
+                        scan_id,
+                        volume,
+                        &existing,
+                        &mut changed,
+                        pending_unchanged,
+                        &stack,
+                        report,
+                        last_error,
+                    )?;
+                    return Ok(report.clone());
+                }
+                let wave_len = stack.len().min(PARALLEL_WAVE_DIRS);
+                let split_at = stack.len() - wave_len;
+                let wave: Vec<PathBuf> = stack.drain(split_at..).collect();
+                if let Some(first) = wave.first() {
+                    self.progress.set_current(path_str(first));
+                }
+                let results = scan_dirs_parallel(
+                    &wave,
+                    exclusions,
+                    &self.cancel,
+                    Some(&existing),
+                    volume,
+                    threads,
+                );
+                let mut cancelled_in_wave = false;
+                for (idx, res) in results.into_iter().enumerate() {
+                    if res.cancelled {
+                        cancelled_in_wave = true;
+                    }
+                    if res.listed {
+                        report.dirs += 1;
+                    }
+                    if res.errors > 0 {
+                        report.errors += res.errors;
+                        for _ in 0..res.errors {
+                            self.progress.add_error();
+                        }
+                        if res.last_error.is_some() {
+                            *last_error = res.last_error;
+                        }
+                    }
+                    for (err_path, include_self) in res.error_paths {
+                        mark_existing_subtree_seen(&existing, &err_path, include_self);
+                    }
+                    if res.cancelled {
+                        stack.push(wave[idx].clone());
+                        continue;
+                    }
+                    let discovered = res.unchanged + res.rows.len() as u64;
+                    if discovered > 0 {
+                        self.progress.add_items(discovered);
+                    }
+                    pending_unchanged += res.unchanged;
+                    changed.extend(res.rows);
+                    stack.extend(res.subdirs);
+                }
+                if cancelled_in_wave || self.cancel.check().is_err() {
+                    self.cancel_diff_pass(
+                        root_id,
+                        scan_id,
+                        volume,
+                        &existing,
+                        &mut changed,
+                        pending_unchanged,
+                        &stack,
+                        report,
+                        last_error,
+                    )?;
+                    return Ok(report.clone());
+                }
+                if changed.len() >= flush_threshold
+                    || changed.len() as u64 + pending_unchanged >= self.batch_size as u64
+                {
+                    let total_delta = changed.len() as u64 + pending_unchanged;
+                    if !changed.is_empty() {
+                        self.db.with_tx(|tx| {
+                            bulk_upsert_prepared_tx(tx, &changed, volume, scan_id, false)
+                        })?;
+                        self.db.bump_files_gen();
+                        changed.clear();
+                    }
+                    report.items += total_delta;
+                    pending_unchanged = 0;
+                    if let Some(hook) = self.on_batch.as_mut() {
+                        hook(&BatchCommitted {
+                            root_id,
+                            rows: total_delta as usize,
+                            items_total: report.items,
+                            pending_dirs: stack.len(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Flush any remaining deltas + mark unseen rows missing in one single transaction.
+        let unseen_ids: Vec<i64> = existing
+            .values()
+            .filter(|row| !row.seen.load(Ordering::Relaxed))
+            .map(|row| row.id)
+            .collect();
+        let final_delta = changed.len() as u64 + pending_unchanged;
+        let marked = self.db.with_tx(|tx| {
+            if !changed.is_empty() {
+                bulk_upsert_prepared_tx(tx, &changed, volume, scan_id, false)?;
+            }
+            let mut marked = 0u64;
+            if !unseen_ids.is_empty() {
+                let mut st = tx.prepare_cached(
+                    "UPDATE files SET present = 0
+                     WHERE id = ?1 AND present = 1 AND indexed_at < ?2",
+                )?;
+                for id in &unseen_ids {
+                    marked += st.execute(params![id, scan_id])? as u64;
+                }
+            }
+            let now = now_ms();
+            let total_items = (report.items + final_delta) as i64;
+            tx.execute(
+                "UPDATE index_state SET status = 'complete', finished_at = ?2, updated_at = ?2,
+                     items_seen = ?3, errors = ?4, pending = '[]', last_error = ?5
+                 WHERE root_id = ?1",
+                params![
+                    root_id,
+                    now,
+                    total_items,
+                    report.errors as i64,
+                    last_error.as_deref()
+                ],
+            )?;
+            tx.execute(
+                "UPDATE index_roots SET last_complete_at = ?2 WHERE id = ?1",
+                params![root_id, now],
+            )?;
+            Ok(marked)
+        })?;
+        if !changed.is_empty() {
+            self.db.bump_files_gen();
+        }
+        changed.clear();
+        report.items += final_delta;
+        report.marked_missing = marked;
+        if final_delta > 0
+            && let Some(hook) = self.on_batch.as_mut()
+        {
+            hook(&BatchCommitted {
+                root_id,
+                rows: final_delta as usize,
+                items_total: report.items,
+                pending_dirs: 0,
+            });
+        }
+        Ok(report.clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cancel_diff_pass(
+        &mut self,
+        root_id: i64,
+        scan_id: i64,
+        volume: VolumeId,
+        existing: &HashMap<String, ExistingRow>,
+        changed: &mut Vec<PreparedFile>,
+        pending_unchanged: u64,
+        pending_dirs: &[PathBuf],
+        report: &mut RootReport,
+        last_error: &Option<String>,
+    ) -> Result<()> {
+        let seen_ids: Vec<i64> = existing
+            .values()
+            .filter(|r| r.seen.load(Ordering::Relaxed))
+            .map(|r| r.id)
+            .collect();
+        let delta = changed.len() as u64 + pending_unchanged;
+        let pending_s = pending_json(pending_dirs);
+        self.db.with_tx(|tx| {
+            if !changed.is_empty() {
+                bulk_upsert_prepared_tx(tx, changed, volume, scan_id, false)?;
+            }
+            if !seen_ids.is_empty() {
+                let mut st =
+                    tx.prepare_cached("UPDATE files SET seen_scan = ?1 WHERE id = ?2")?;
+                for id in &seen_ids {
+                    st.execute(params![scan_id, id])?;
+                }
+            }
+            write_checkpoint(
+                tx,
+                root_id,
+                &pending_s,
+                delta as i64,
+                report.errors as i64,
+                last_error,
+                ScanStatus::Interrupted,
+            )
+        })?;
+        if !changed.is_empty() {
+            self.db.bump_files_gen();
+        }
+        changed.clear();
+        report.items += delta;
+        report.outcome = IndexOutcome::Cancelled;
         Ok(())
     }
 
@@ -581,6 +1414,7 @@ impl<'a> Indexer<'a> {
                     report.marked_missing = mark_subtree_missing_tx(tx, &dir_s, false)?;
                     Ok(())
                 })?;
+                self.db.bump_files_gen();
                 return Ok(report);
             }
             _ => {
@@ -649,6 +1483,7 @@ impl<'a> Indexer<'a> {
             }
             Ok(())
         })?;
+        self.db.bump_files_gen();
         Ok(report)
     }
 }
@@ -717,6 +1552,760 @@ fn is_reparse_point(md: &fs::Metadata) -> bool {
 #[cfg(not(windows))]
 fn is_reparse_point(_md: &fs::Metadata) -> bool {
     false
+}
+
+/// RAII guard that temporarily drops non-unique secondary indexes and triggers on `files`
+/// during an empty-table bulk index, then rebuilds them in one sorted pass (including FTS5)
+/// on `finish()` or `Drop` (safe on cancel, error, and panic).
+struct BulkIndexGuard<'a> {
+    db: &'a Db,
+    saved_ddl: Vec<String>,
+    prev_autocheckpoint: i64,
+    prev_cache_size: i64,
+    restored: bool,
+}
+
+impl<'a> BulkIndexGuard<'a> {
+    fn enter(db: &'a Db) -> Result<Self> {
+        let (saved_ddl, prev_autocheckpoint, prev_cache_size) = db.with_conn(|c| {
+            let prev: i64 = c.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))?;
+            let prev_cache: i64 = c.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
+            let mut ddls: Vec<(String, String, String)> = Vec::new();
+            {
+                let mut st = c.prepare(
+                    "SELECT type, name, sql FROM sqlite_master
+                     WHERE tbl_name = 'files' AND type IN ('index', 'trigger') AND sql IS NOT NULL",
+                )?;
+                let mut rows = st.query([])?;
+                while let Some(r) = rows.next()? {
+                    ddls.push((r.get(0)?, r.get(1)?, r.get(2)?));
+                }
+            }
+            let mut saved = Vec::with_capacity(ddls.len());
+            let tx = c.transaction()?;
+            for (kind, name, sql) in ddls {
+                // Keep any UNIQUE indexes intact; drop only non-unique secondary indexes and triggers.
+                if kind == "index" && sql.to_ascii_uppercase().contains("UNIQUE") {
+                    continue;
+                }
+                let drop_kw = if kind == "index" { "INDEX" } else { "TRIGGER" };
+                tx.execute_batch(&format!("DROP {drop_kw} IF EXISTS \"{name}\";"))?;
+                saved.push(sql);
+            }
+            tx.commit()?;
+            c.execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA cache_size = -128000;")?;
+            Ok((saved, prev, prev_cache))
+        })?;
+        Ok(Self {
+            db,
+            saved_ddl,
+            prev_autocheckpoint,
+            prev_cache_size,
+            restored: false,
+        })
+    }
+
+    fn restore_inner(&mut self) -> Result<()> {
+        if self.restored {
+            return Ok(());
+        }
+        self.restored = true;
+        self.db.with_conn(|c| {
+            let tx = c.transaction()?;
+            for sql in &self.saved_ddl {
+                tx.execute_batch(sql)?;
+            }
+            tx.commit()?;
+            c.execute_batch(&format!(
+                "PRAGMA wal_autocheckpoint = {}; PRAGMA cache_size = {}; PRAGMA optimize;",
+                self.prev_autocheckpoint, self.prev_cache_size
+            ))?;
+            Ok(())
+        })
+    }
+
+    fn finish(mut self) -> Result<()> {
+        self.restore_inner()
+    }
+}
+
+impl Drop for BulkIndexGuard<'_> {
+    fn drop(&mut self) {
+        if !self.restored {
+            let _ = self.restore_inner();
+        }
+    }
+}
+
+struct ExistingRow {
+    id: i64,
+    #[cfg(windows)]
+    exact_path: String,
+    volume_id: i64,
+    kind: EntryKind,
+    size: u64,
+    mtime: Option<i64>,
+    ctime: Option<i64>,
+    seen: AtomicBool,
+}
+
+impl ExistingRow {
+    #[inline]
+    fn matches(
+        &self,
+        exact_path: &str,
+        volume_id: i64,
+        kind: EntryKind,
+        size: u64,
+        mtime: Option<i64>,
+        ctime: Option<i64>,
+    ) -> bool {
+        #[cfg(windows)]
+        if self.exact_path != exact_path {
+            return false;
+        }
+        #[cfg(not(windows))]
+        let _ = exact_path;
+        self.volume_id == volume_id
+            && self.kind == kind
+            && self.size == size
+            && self.mtime == mtime
+            && self.ctime == ctime
+    }
+}
+
+struct TreeWalkResult {
+    dirs: u64,
+    unchanged: u64,
+    errors: u64,
+    cancelled: bool,
+    last_error: Option<String>,
+    error_paths: Vec<(PathBuf, bool)>,
+    rows: Vec<PreparedFile>,
+    pending_dirs: Vec<PathBuf>,
+}
+
+/// Single-scope work-stealing parallel walk of `root` (spawns workers once for the entire
+/// tree, avoiding per-wave thread-spawn overhead).
+fn walk_tree_parallel(
+    root: &Path,
+    exclusions: &Exclusions,
+    cancel: &CancelToken,
+    existing: Option<&HashMap<String, ExistingRow>>,
+    volume: VolumeId,
+    threads: usize,
+    progress: &Progress,
+) -> TreeWalkResult {
+    use parking_lot::{Condvar, Mutex};
+    use std::collections::VecDeque;
+
+    struct QueueState {
+        queue: VecDeque<PathBuf>,
+        active: usize,
+        done: bool,
+    }
+
+    struct WorkerOut {
+        dirs: u64,
+        unchanged: u64,
+        errors: u64,
+        cancelled: bool,
+        last_error: Option<String>,
+        error_paths: Vec<(PathBuf, bool)>,
+        rows: Vec<PreparedFile>,
+        requeue: Vec<PathBuf>,
+    }
+
+    let state = Mutex::new(QueueState {
+        queue: VecDeque::from([root.to_path_buf()]),
+        active: 0,
+        done: false,
+    });
+    let ready = Condvar::new();
+    let n_threads = threads.max(1);
+
+    let outputs: Vec<WorkerOut> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..n_threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut acc = WorkerOut {
+                        dirs: 0,
+                        unchanged: 0,
+                        errors: 0,
+                        cancelled: false,
+                        last_error: None,
+                        error_paths: Vec::new(),
+                        rows: Vec::new(),
+                        requeue: Vec::new(),
+                    };
+                    loop {
+                        let dir = {
+                            let mut st = state.lock();
+                            loop {
+                                if st.done || cancel.is_cancelled() {
+                                    if cancel.is_cancelled() {
+                                        acc.cancelled = true;
+                                    }
+                                    st.done = true;
+                                    ready.notify_all();
+                                    return acc;
+                                }
+                                if let Some(d) = st.queue.pop_back() {
+                                    st.active += 1;
+                                    break d;
+                                }
+                                if st.active == 0 {
+                                    st.done = true;
+                                    ready.notify_all();
+                                    return acc;
+                                }
+                                ready.wait(&mut st);
+                            }
+                        };
+                        let res = scan_one_dir(&dir, exclusions, cancel, existing, volume);
+                        if res.listed {
+                            acc.dirs += 1;
+                        }
+                        if res.errors > 0 {
+                            acc.errors += res.errors;
+                            for _ in 0..res.errors {
+                                progress.add_error();
+                            }
+                            if res.last_error.is_some() {
+                                acc.last_error = res.last_error;
+                            }
+                        }
+                        acc.error_paths.extend(res.error_paths);
+                        if res.cancelled {
+                            acc.cancelled = true;
+                            acc.requeue.push(dir);
+                            let mut st = state.lock();
+                            st.active -= 1;
+                            st.done = true;
+                            ready.notify_all();
+                            return acc;
+                        }
+                        let discovered = res.unchanged + res.rows.len() as u64;
+                        if discovered > 0 {
+                            progress.add_items(discovered);
+                        }
+                        acc.unchanged += res.unchanged;
+                        acc.rows.extend(res.rows);
+                        let pushed = res.subdirs.len();
+                        let mut st = state.lock();
+                        st.active -= 1;
+                        for sub in res.subdirs {
+                            st.queue.push_back(sub);
+                        }
+                        if pushed == 1 {
+                            ready.notify_one();
+                        } else if pushed > 1 {
+                            ready.notify_all();
+                        } else if st.active == 0 && st.queue.is_empty() {
+                            st.done = true;
+                            ready.notify_all();
+                        }
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("indexer walk worker panicked"))
+            .collect()
+    });
+
+    let mut pending_dirs: Vec<PathBuf> = state.into_inner().queue.into_iter().collect();
+    let total_rows: usize = outputs.iter().map(|o| o.rows.len()).sum();
+    let mut rows = Vec::with_capacity(total_rows);
+    let mut dirs = 0u64;
+    let mut unchanged = 0u64;
+    let mut errors = 0u64;
+    let mut cancelled = false;
+    let mut last_error = None;
+    let mut error_paths = Vec::new();
+    for out in outputs {
+        dirs += out.dirs;
+        unchanged += out.unchanged;
+        errors += out.errors;
+        cancelled |= out.cancelled;
+        if out.last_error.is_some() {
+            last_error = out.last_error;
+        }
+        error_paths.extend(out.error_paths);
+        pending_dirs.extend(out.requeue);
+        rows.extend(out.rows);
+    }
+    TreeWalkResult {
+        dirs,
+        unchanged,
+        errors,
+        cancelled,
+        last_error,
+        error_paths,
+        rows,
+        pending_dirs,
+    }
+}
+
+fn mark_existing_subtree_seen(
+    existing: &HashMap<String, ExistingRow>,
+    path: &Path,
+    include_self: bool,
+) {
+    let path_s = path_str(path);
+    let self_key = path_key(&path_s);
+    if include_self
+        && let Some(row) = existing.get(&self_key)
+    {
+        row.seen.store(true, Ordering::Relaxed);
+    }
+    let (lo, _) = subtree_bounds(&path_s);
+    let prefix = path_key(&lo);
+    for (k, row) in existing {
+        if k.starts_with(&prefix) {
+            row.seen.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+fn prepared_from_new_file(f: NewFile) -> PreparedFile {
+    let path = path_str(&f.path);
+    let name = f
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.clone());
+    let parent = f.path.parent().map(path_str).unwrap_or_default();
+    PreparedFile::new(path, parent, name, f.kind, f.size, f.mtime, f.ctime)
+}
+
+fn indexer_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8)
+}
+
+struct DirScanResult {
+    listed: bool,
+    cancelled: bool,
+    subdirs: Vec<PathBuf>,
+    rows: Vec<PreparedFile>,
+    unchanged: u64,
+    errors: u64,
+    last_error: Option<String>,
+    error_paths: Vec<(PathBuf, bool)>,
+}
+
+fn scan_dirs_parallel(
+    dirs: &[PathBuf],
+    exclusions: &Exclusions,
+    cancel: &CancelToken,
+    existing: Option<&HashMap<String, ExistingRow>>,
+    volume: VolumeId,
+    threads: usize,
+) -> Vec<DirScanResult> {
+    if dirs.len() <= 1 || threads <= 1 {
+        return dirs
+            .iter()
+            .map(|d| scan_one_dir(d, exclusions, cancel, existing, volume))
+            .collect();
+    }
+    use std::sync::atomic::AtomicUsize;
+    let next = AtomicUsize::new(0);
+    let n_threads = threads.min(dirs.len());
+    let mut out: Vec<Option<DirScanResult>> = (0..dirs.len()).map(|_| None).collect();
+    let chunks: Vec<Vec<(usize, DirScanResult)>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..n_threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(dir) = dirs.get(i) else { break };
+                        let r = scan_one_dir(dir, exclusions, cancel, existing, volume);
+                        local.push((i, r));
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("indexer scan worker panicked"))
+            .collect()
+    });
+    for (i, r) in chunks.into_iter().flatten() {
+        out[i] = Some(r);
+    }
+    out.into_iter()
+        .map(|r| r.expect("every dir scanned"))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn statx_ts_ms(ts: rustix::fs::StatxTimestamp) -> Option<i64> {
+    if ts.tv_sec == 0 && ts.tv_nsec == 0 {
+        return None;
+    }
+    Some(ts.tv_sec.saturating_mul(1_000) + i64::from(ts.tv_nsec / 1_000_000))
+}
+
+#[cfg(target_os = "linux")]
+fn scan_one_dir(
+    dir: &Path,
+    exclusions: &Exclusions,
+    cancel: &CancelToken,
+    existing: Option<&HashMap<String, ExistingRow>>,
+    volume: VolumeId,
+) -> DirScanResult {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, StatxFlags, open, statat, statx};
+
+    let mut out = DirScanResult {
+        listed: false,
+        cancelled: false,
+        subdirs: Vec::new(),
+        rows: Vec::new(),
+        unchanged: 0,
+        errors: 0,
+        last_error: None,
+        error_paths: Vec::new(),
+    };
+    if cancel.is_cancelled() {
+        out.cancelled = true;
+        return out;
+    }
+
+    let dir_fd = match open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(e) => {
+            let io_err = std::io::Error::from_raw_os_error(e.raw_os_error());
+            out.errors += 1;
+            out.last_error = Some(format!("{}: {io_err}", dir.display()));
+            out.error_paths.push((dir.to_path_buf(), false));
+            return out;
+        }
+    };
+    let stat_fd = match rustix::io::dup(&dir_fd) {
+        Ok(fd) => fd,
+        Err(e) => {
+            let io_err = std::io::Error::from_raw_os_error(e.raw_os_error());
+            out.errors += 1;
+            out.last_error = Some(format!("{}: {io_err}", dir.display()));
+            out.error_paths.push((dir.to_path_buf(), false));
+            return out;
+        }
+    };
+    let mut rd = match Dir::new(dir_fd) {
+        Ok(rd) => rd,
+        Err(e) => {
+            let io_err = std::io::Error::from_raw_os_error(e.raw_os_error());
+            out.errors += 1;
+            out.last_error = Some(format!("{}: {io_err}", dir.display()));
+            out.error_paths.push((dir.to_path_buf(), false));
+            return out;
+        }
+    };
+    out.listed = true;
+
+    let parent_s = path_str(dir);
+    let mut path_buf = String::with_capacity(parent_s.len() + 64);
+    path_buf.push_str(&parent_s);
+    if !path_buf.ends_with('/') {
+        path_buf.push('/');
+    }
+    let prefix_len = path_buf.len();
+
+    let has_name_excl = !exclusions.names.is_empty();
+    let has_folder_excl = !exclusions.folders.is_empty();
+    let has_ext_excl = !exclusions.exts.is_empty();
+    let mut use_statx = true;
+    let mut seen = 0usize;
+
+    const MASK: StatxFlags = StatxFlags::TYPE
+        .union(StatxFlags::SIZE)
+        .union(StatxFlags::MTIME)
+        .union(StatxFlags::BTIME);
+
+    while let Some(item) = rd.next() {
+        seen += 1;
+        if seen.is_multiple_of(256) && cancel.is_cancelled() {
+            out.cancelled = true;
+            return out;
+        }
+        let de = match item {
+            Ok(d) => d,
+            Err(e) => {
+                let io_err = std::io::Error::from_raw_os_error(e.raw_os_error());
+                out.errors += 1;
+                out.last_error = Some(format!("{}: {io_err}", dir.display()));
+                out.error_paths.push((dir.to_path_buf(), false));
+                continue;
+            }
+        };
+        let raw_name = de.file_name();
+        let bytes = raw_name.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        let name_cow = String::from_utf8_lossy(bytes);
+        let name_str = name_cow.as_ref();
+        if has_name_excl {
+            let name_lc = if name_str.is_ascii() {
+                name_str.to_ascii_lowercase()
+            } else {
+                name_str.to_lowercase()
+            };
+            if exclusions.excludes_name(&name_lc) {
+                continue;
+            }
+        }
+        path_buf.truncate(prefix_len);
+        path_buf.push_str(name_str);
+
+        let meta_res = if use_statx {
+            match statx(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW, MASK) {
+                Ok(stx) => {
+                    let ft = FileType::from_raw_mode(u32::from(stx.stx_mode));
+                    let kind = match ft {
+                        FileType::Symlink => EntryKind::Link,
+                        FileType::Directory => EntryKind::Dir,
+                        _ => EntryKind::File,
+                    };
+                    let size = if kind == EntryKind::File {
+                        stx.stx_size
+                    } else {
+                        0
+                    };
+                    let mtime = if stx.stx_mask & StatxFlags::MTIME.bits() != 0 {
+                        statx_ts_ms(stx.stx_mtime)
+                    } else {
+                        None
+                    };
+                    let ctime = if stx.stx_mask & StatxFlags::BTIME.bits() != 0 {
+                        statx_ts_ms(stx.stx_btime)
+                    } else {
+                        None
+                    };
+                    Ok((kind, size, mtime, ctime))
+                }
+                Err(rustix::io::Errno::NOSYS) => {
+                    use_statx = false;
+                    statat(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW).map(|st| {
+                        let ft = FileType::from_raw_mode(st.st_mode);
+                        let kind = match ft {
+                            FileType::Symlink => EntryKind::Link,
+                            FileType::Directory => EntryKind::Dir,
+                            _ => EntryKind::File,
+                        };
+                        let size = if kind == EntryKind::File {
+                            st.st_size.max(0) as u64
+                        } else {
+                            0
+                        };
+                        let mtime = Some(
+                            (st.st_mtime as i64).saturating_mul(1_000)
+                                + (st.st_mtime_nsec as i64) / 1_000_000,
+                        );
+                        (kind, size, mtime, None)
+                    })
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            statat(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW).map(|st| {
+                let ft = FileType::from_raw_mode(st.st_mode);
+                let kind = match ft {
+                    FileType::Symlink => EntryKind::Link,
+                    FileType::Directory => EntryKind::Dir,
+                    _ => EntryKind::File,
+                };
+                let size = if kind == EntryKind::File {
+                    st.st_size.max(0) as u64
+                } else {
+                    0
+                };
+                let mtime = Some(
+                    (st.st_mtime as i64).saturating_mul(1_000)
+                        + (st.st_mtime_nsec as i64) / 1_000_000,
+                );
+                (kind, size, mtime, None)
+            })
+        };
+
+        let (kind, size, mtime, ctime) = match meta_res {
+            Ok(v) => v,
+            Err(e) => {
+                let io_err = std::io::Error::from_raw_os_error(e.raw_os_error());
+                out.errors += 1;
+                out.last_error = Some(format!("{path_buf}: {io_err}"));
+                out.error_paths.push((PathBuf::from(&path_buf), true));
+                continue;
+            }
+        };
+
+        match kind {
+            EntryKind::Dir => {
+                if has_folder_excl && exclusions.excludes_folder(&path_buf) {
+                    continue;
+                }
+                out.subdirs.push(PathBuf::from(&path_buf));
+            }
+            EntryKind::File | EntryKind::Link => {
+                if has_ext_excl {
+                    let ext = ext_of_name(name_str);
+                    if exclusions.excludes_ext(&ext) {
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if let Some(map) = existing {
+            if let Some(row) = map.get(path_buf.as_str()) {
+                row.seen.store(true, Ordering::Relaxed);
+                if row.matches(&path_buf, volume, kind, size, mtime, ctime) {
+                    out.unchanged += 1;
+                    continue;
+                }
+            }
+        }
+
+        out.rows.push(PreparedFile::new(
+            path_buf.clone(),
+            parent_s.clone(),
+            name_str.to_owned(),
+            kind,
+            size,
+            mtime,
+            ctime,
+        ));
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+fn scan_one_dir(
+    dir: &Path,
+    exclusions: &Exclusions,
+    cancel: &CancelToken,
+    existing: Option<&HashMap<String, ExistingRow>>,
+    volume: VolumeId,
+) -> DirScanResult {
+    let mut out = DirScanResult {
+        listed: false,
+        cancelled: false,
+        subdirs: Vec::new(),
+        rows: Vec::new(),
+        unchanged: 0,
+        errors: 0,
+        last_error: None,
+        error_paths: Vec::new(),
+    };
+    if cancel.is_cancelled() {
+        out.cancelled = true;
+        return out;
+    }
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            out.errors += 1;
+            out.last_error = Some(format!("{}: {e}", dir.display()));
+            out.error_paths.push((dir.to_path_buf(), false));
+            return out;
+        }
+    };
+    out.listed = true;
+    let parent_s = path_str(dir);
+    let has_name_excl = !exclusions.names.is_empty();
+    let has_folder_excl = !exclusions.folders.is_empty();
+    let has_ext_excl = !exclusions.exts.is_empty();
+    let mut seen = 0usize;
+
+    for de in rd {
+        seen += 1;
+        if seen.is_multiple_of(256) && cancel.is_cancelled() {
+            out.cancelled = true;
+            return out;
+        }
+        let de = match de {
+            Ok(d) => d,
+            Err(e) => {
+                out.errors += 1;
+                out.last_error = Some(format!("{}: {e}", dir.display()));
+                out.error_paths.push((dir.to_path_buf(), false));
+                continue;
+            }
+        };
+        let path = de.path();
+        let name = de.file_name().to_string_lossy().into_owned();
+        if has_name_excl {
+            let name_lc = if name.is_ascii() {
+                name.to_ascii_lowercase()
+            } else {
+                name.to_lowercase()
+            };
+            if exclusions.excludes_name(&name_lc) {
+                continue;
+            }
+        }
+        // `DirEntry::metadata` uses FindFirstFile data on Windows (no extra syscall) and lstat on Unix.
+        let md = match de.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                out.errors += 1;
+                out.last_error = Some(format!("{}: {e}", path.display()));
+                out.error_paths.push((path, true));
+                continue;
+            }
+        };
+        let kind = kind_of(&md);
+        let full_s = path_str(&path);
+        match kind {
+            EntryKind::Dir => {
+                if has_folder_excl && exclusions.excludes_folder(&path_key(&full_s)) {
+                    continue;
+                }
+                out.subdirs.push(path);
+            }
+            EntryKind::File | EntryKind::Link => {
+                if has_ext_excl {
+                    let ext = ext_of_name(&name);
+                    if exclusions.excludes_ext(&ext) {
+                        continue;
+                    }
+                }
+            }
+        }
+        let size = if kind == EntryKind::File { md.len() } else { 0 };
+        let mtime = md.modified().ok().map(system_time_ms);
+        let ctime = md.created().ok().map(system_time_ms);
+        if let Some(map) = existing {
+            let key = path_key(&full_s);
+            if let Some(row) = map.get(&key) {
+                row.seen.store(true, Ordering::Relaxed);
+                if row.matches(&full_s, volume, kind, size, mtime, ctime) {
+                    out.unchanged += 1;
+                    continue;
+                }
+            }
+        }
+        out.rows.push(PreparedFile::new(
+            full_s,
+            parent_s.clone(),
+            name,
+            kind,
+            size,
+            mtime,
+            ctime,
+        ));
+    }
+    out
 }
 
 #[cfg(test)]

@@ -21,7 +21,7 @@ use crate::error::Result;
 use crate::files::{
     FileRecord, RECORD_COLS, entry_kind_str, media_kind_str, normalize_dir, subtree_bounds,
 };
-use crate::{Db, path_str};
+use crate::{Db, NameIndex, path_str};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum SortField {
@@ -87,13 +87,17 @@ impl CompiledQuery {
     pub(crate) fn uses_video_meta(&self) -> bool {
         self.where_sql.contains("vm.")
     }
+    pub(crate) fn uses_annotations(&self) -> bool {
+        self.where_sql.contains("a.")
+    }
 }
 
-struct Compiler {
+struct Compiler<'a> {
     params: Vec<Value>,
+    name_index: Option<&'a NameIndex>,
 }
 
-impl Compiler {
+impl Compiler<'_> {
     fn bind(&mut self, v: impl Into<Value>) -> String {
         self.params.push(v.into());
         format!("?{}", self.params.len())
@@ -185,12 +189,32 @@ impl Compiler {
                 let needle = self.bind_s(t);
                 (
                     format!(
-                        "(instr(f.path_lc, {needle}) > 0 OR instr(ulower(COALESCE(a.notes, '')), {needle}) > 0)"
+                        "(instr(f.path_lc, {needle}) > 0 OR (a.notes IS NOT NULL AND instr(ulower(a.notes), {needle}) > 0))"
                     ),
                     false,
                 )
             }
-            Filter::Name(t) => (self.contains("f.name_lc", t), false),
+            Filter::Name(t) => {
+                if let Some(idx) = self.name_index
+                    && let Some(ids) = idx.find_contains(t, 500)
+                {
+                    if ids.is_empty() {
+                        return ("0".into(), false);
+                    }
+                    if ids.len() == 1 {
+                        return (format!("f.id = {}", self.bind(ids[0])), false);
+                    }
+                    let mut list = String::with_capacity(ids.len() * 5);
+                    for (i, id) in ids.into_iter().enumerate() {
+                        if i > 0 {
+                            list.push(',');
+                        }
+                        list.push_str(&self.bind(id));
+                    }
+                    return (format!("f.id IN ({list})"), false);
+                }
+                (self.contains("f.name_lc", t), false)
+            }
             Filter::Glob(g) => {
                 // SQLite GLOB: '*' and '?' as typed; '[' must be escaped as a class.
                 let pat = g.replace('[', "[[]");
@@ -249,9 +273,18 @@ impl Compiler {
                 ),
                 false,
             ),
-            Filter::Lens(s) => (self.contains("ulower(COALESCE(im.lens, ''))", s), false),
-            Filter::Codec(s) => (self.contains("ulower(COALESCE(vm.codec, ''))", s), false),
-            Filter::Notes(s) => (self.contains("ulower(COALESCE(a.notes, ''))", s), false),
+            Filter::Lens(s) => (
+                format!("(im.lens IS NOT NULL AND {})", self.contains("ulower(im.lens)", s)),
+                false,
+            ),
+            Filter::Codec(s) => (
+                format!("(vm.codec IS NOT NULL AND {})", self.contains("ulower(vm.codec)", s)),
+                false,
+            ),
+            Filter::Notes(s) => (
+                format!("(a.notes IS NOT NULL AND {})", self.contains("ulower(a.notes)", s)),
+                false,
+            ),
             Filter::Iso(c) => (self.cmp_int("im.iso", c), true),
             Filter::Aperture(c) => (self.cmp_real("im.aperture", c, APERTURE_EPS), true),
             Filter::FocalLength(c) => (self.cmp_real("im.focal_length", c, FOCAL_EPS), true),
@@ -319,12 +352,23 @@ fn to_i64_cmp(c: &Cmp<u64>) -> Cmp<i64> {
 
 /// Compile the query's predicate (no presence/scope/sort handling).
 pub fn compile_query(q: &Query) -> CompiledQuery {
-    let mut c = Compiler { params: Vec::new() };
+    compile_query_with_index(q, None)
+}
+
+fn compile_query_with_index(q: &Query, name_index: Option<&NameIndex>) -> CompiledQuery {
+    let mut c = Compiler {
+        params: Vec::new(),
+        name_index,
+    };
     let where_sql = c.expr(&q.expr);
     CompiledQuery {
         where_sql,
         params: c.params,
     }
+}
+
+fn query_uses_name_filter(q: &Query) -> bool {
+    q.filters().iter().any(|f| matches!(f, Filter::Name(_)))
 }
 
 fn sort_sql(s: SortField) -> &'static str {
@@ -343,8 +387,18 @@ fn sort_sql(s: SortField) -> &'static str {
 }
 
 /// Build the full statement. `count_only` produces `SELECT COUNT(*)`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_sql(q: &Query, opts: &SearchOptions, count_only: bool) -> (String, Vec<Value>) {
-    let mut cq = compile_query(q);
+    build_sql_with_index(q, opts, count_only, None)
+}
+
+fn build_sql_with_index(
+    q: &Query,
+    opts: &SearchOptions,
+    count_only: bool,
+    name_index: Option<&NameIndex>,
+) -> (String, Vec<Value>) {
+    let mut cq = compile_query_with_index(q, name_index);
     let mut wheres = vec![cq.where_sql.clone()];
     let mentions_presence = q
         .filters()
@@ -369,8 +423,13 @@ pub(crate) fn build_sql(q: &Query, opts: &SearchOptions, count_only: bool) -> (S
     let sort_col = sort_sql(opts.sort);
     let needs_im = cq.uses_image_meta() || (!count_only && sort_col.contains("im."));
     let needs_vm = cq.uses_video_meta() || (!count_only && sort_col.contains("vm."));
+    let needs_ann = !count_only || cq.uses_annotations();
     let mut sql = if count_only {
-        String::from("SELECT COUNT(*) FROM files f LEFT JOIN annotations a ON a.file_id = f.id")
+        if needs_ann {
+            String::from("SELECT COUNT(*) FROM files f LEFT JOIN annotations a ON a.file_id = f.id")
+        } else {
+            String::from("SELECT COUNT(*) FROM files f")
+        }
     } else {
         format!("SELECT {RECORD_COLS} FROM files f LEFT JOIN annotations a ON a.file_id = f.id")
     };
@@ -396,7 +455,20 @@ pub(crate) fn build_sql(q: &Query, opts: &SearchOptions, count_only: bool) -> (S
 
 impl Db {
     pub fn search(&self, q: &Query, opts: &SearchOptions) -> Result<Vec<FileRecord>> {
-        let (sql, params) = build_sql(q, opts, false);
+        if query_uses_name_filter(q) {
+            return self.with_conn_and_name_index(|c, idx| {
+                let (sql, params) = build_sql_with_index(q, opts, false, Some(idx));
+                let mut st = c.prepare(&sql)?;
+                let rows = st
+                    .query_map(
+                        rusqlite::params_from_iter(params.iter()),
+                        FileRecord::from_row,
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            });
+        }
+        let (sql, params) = build_sql_with_index(q, opts, false, None);
         self.with_conn(|c| {
             let mut st = c.prepare(&sql)?;
             let rows = st
@@ -416,7 +488,17 @@ impl Db {
 
     /// Number of matches (ignores limit/offset/sort).
     pub fn count(&self, q: &Query, opts: &SearchOptions) -> Result<u64> {
-        let (sql, params) = build_sql(q, opts, true);
+        if query_uses_name_filter(q) {
+            return self.with_conn_and_name_index(|c, idx| {
+                let (sql, params) = build_sql_with_index(q, opts, true, Some(idx));
+                let n: i64 =
+                    c.query_row(&sql, rusqlite::params_from_iter(params.iter()), |r| {
+                        r.get(0)
+                    })?;
+                Ok(n as u64)
+            });
+        }
+        let (sql, params) = build_sql_with_index(q, opts, true, None);
         self.with_conn(|c| {
             let n: i64 = c.query_row(&sql, rusqlite::params_from_iter(params.iter()), |r| {
                 r.get(0)
@@ -843,6 +925,80 @@ mod tests {
             db.search_str("size:>12zb", &SearchOptions::default()),
             Err(crate::DbError::Query(_))
         ));
+    }
+
+    #[test]
+    fn fts_and_composite_indexes_are_used_and_stay_synced() {
+        let f = fixture();
+        let explain = |q: &str, opts: &SearchOptions| -> String {
+            let parsed = Query::parse(q).unwrap();
+            let (sql, params) = build_sql(&parsed, opts, false);
+            f.db.with_conn(|c| {
+                let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let rows: Vec<String> = st
+                    .query_map(rusqlite::params_from_iter(params.iter()), |r| {
+                        r.get::<_, String>(3)
+                    })?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(rows.join(" | "))
+            })
+            .unwrap()
+        };
+
+        let opts = SearchOptions {
+            limit: Some(100),
+            ..Default::default()
+        };
+        let ext_plan = explain("ext:jpg", &opts);
+        assert!(
+            ext_plan.contains("idx_files_ext_present_name"),
+            "ext:jpg should use composite index: {ext_plan}"
+        );
+        assert!(
+            !ext_plan.contains("TEMP B-TREE"),
+            "ext:jpg should not sort via temp b-tree: {ext_plan}"
+        );
+
+        let name_plan = f
+            .db
+            .with_conn_and_name_index(|c, idx| {
+                let parsed = Query::parse("name:sunset").unwrap();
+                let (sql, params) = build_sql_with_index(&parsed, &opts, false, Some(idx));
+                let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let rows: Vec<String> = st
+                    .query_map(rusqlite::params_from_iter(params.iter()), |r| {
+                        r.get::<_, String>(3)
+                    })?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(rows.join(" | "))
+            })
+            .unwrap();
+        assert!(
+            name_plan.contains("PRIMARY KEY") || name_plan.contains("rowid"),
+            "name:sunset should resolve via in-memory NameIndex to primary key lookup: {name_plan}"
+        );
+
+        // Short (<3 chars), special characters, and negation stay accurate.
+        assert_eq!(
+            names(&f, "name:a"),
+            set(&["Acme", "beach.jpg", "clip_a.mp4"])
+        );
+        assert_eq!(names(&f, "name:\"[1]\""), set(&["Фото [1].jpg"]));
+        assert!(!names(&f, "-name:sunset").contains("sunset_001.CR3"));
+
+        // Relink rename automatically invalidates and refreshes NameIndex.
+        let old = PathBuf::from(wp(r"D:\Clients\Acme\beach.jpg"));
+        let new = PathBuf::from(wp(r"D:\Clients\Acme\glacier_renamed.jpg"));
+        f.db.relink(&old, &new, None).unwrap();
+        let all_opts = SearchOptions {
+            include_offline: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            f.db.search_str("name:glacier", &all_opts).unwrap().len(),
+            1
+        );
+        assert_eq!(f.db.search_str("name:beach", &all_opts).unwrap().len(), 0);
     }
 
     #[allow(dead_code)]

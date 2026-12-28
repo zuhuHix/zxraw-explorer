@@ -439,13 +439,15 @@ impl Query {
     }
 
     /// Three-valued evaluation: `None` = cannot be decided without the database.
+    #[inline]
     pub fn eval_entry(&self, e: &FileEntry) -> Option<bool> {
-        let v = EntryView {
-            e,
-            name_lc: e.name.to_lowercase(),
-            path_lc: e.path.to_string_lossy().to_lowercase(),
-        };
-        eval(&self.expr, &v)
+        match &self.expr {
+            Expr::And(items) if items.is_empty() => Some(true),
+            Expr::Term(f) => eval_filter(f, e),
+            Expr::Or(items) => eval_or(items, e),
+            Expr::And(items) => eval_and(items, e),
+            Expr::Not(x) => eval(x, e).map(|b| !b),
+        }
     }
 }
 
@@ -460,41 +462,50 @@ impl FromStr for Query {
 // Evaluation against FileEntry
 // ---------------------------------------------------------------------------
 
-struct EntryView<'a> {
-    e: &'a FileEntry,
-    name_lc: String,
-    path_lc: String,
+#[inline]
+fn eval_and(items: &[Expr], e: &FileEntry) -> Option<bool> {
+    let mut unknown = false;
+    for x in items {
+        let r = match x {
+            Expr::Term(f) => eval_filter(f, e),
+            other => eval(other, e),
+        };
+        match r {
+            Some(false) => return Some(false),
+            None => unknown = true,
+            Some(true) => {}
+        }
+    }
+    if unknown { None } else { Some(true) }
 }
 
-fn eval(expr: &Expr, v: &EntryView<'_>) -> Option<bool> {
+#[inline]
+fn eval_or(items: &[Expr], e: &FileEntry) -> Option<bool> {
+    let mut unknown = false;
+    for x in items {
+        let r = match x {
+            Expr::Term(f) => eval_filter(f, e),
+            other => eval(other, e),
+        };
+        match r {
+            Some(true) => return Some(true),
+            None => unknown = true,
+            Some(false) => {}
+        }
+    }
+    if unknown { None } else { Some(false) }
+}
+
+fn eval(expr: &Expr, e: &FileEntry) -> Option<bool> {
     match expr {
-        Expr::And(items) => {
-            let mut unknown = false;
-            for x in items {
-                match eval(x, v) {
-                    Some(false) => return Some(false),
-                    None => unknown = true,
-                    Some(true) => {}
-                }
-            }
-            if unknown { None } else { Some(true) }
-        }
-        Expr::Or(items) => {
-            let mut unknown = false;
-            for x in items {
-                match eval(x, v) {
-                    Some(true) => return Some(true),
-                    None => unknown = true,
-                    Some(false) => {}
-                }
-            }
-            if unknown { None } else { Some(false) }
-        }
-        Expr::Not(x) => eval(x, v).map(|b| !b),
-        Expr::Term(f) => eval_filter(f, v),
+        Expr::And(items) => eval_and(items, e),
+        Expr::Or(items) => eval_or(items, e),
+        Expr::Not(x) => eval(x, e).map(|b| !b),
+        Expr::Term(f) => eval_filter(f, e),
     }
 }
 
+#[inline]
 fn system_time_ms(t: SystemTime) -> i64 {
     match t.duration_since(UNIX_EPOCH) {
         Ok(d) => d.as_millis() as i64,
@@ -502,14 +513,134 @@ fn system_time_ms(t: SystemTime) -> i64 {
     }
 }
 
-fn eval_filter(f: &Filter, v: &EntryView<'_>) -> Option<bool> {
-    let e = v.e;
+/// Case-insensitive substring check where `haystack` is pure ASCII and `needle_lc` is already
+/// lowercased ASCII. Semantically identical to `haystack.to_lowercase().contains(needle_lc)`.
+#[inline]
+fn ascii_contains_lc(haystack: &[u8], needle_lc: &[u8]) -> bool {
+    let n = needle_lc.len();
+    if n == 0 {
+        return true;
+    }
+    if n > haystack.len() {
+        return false;
+    }
+    let first_lo = needle_lc[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    if n == 1 {
+        return if first_lo == first_hi {
+            haystack.contains(&first_lo)
+        } else {
+            haystack.iter().any(|&b| b == first_lo || b == first_hi)
+        };
+    }
+    let rest = &needle_lc[1..];
+    let end = haystack.len() - n;
+    let mut i = 0;
+    if first_lo == first_hi {
+        while i <= end {
+            if haystack[i] == first_lo && haystack[i + 1..i + n].eq_ignore_ascii_case(rest) {
+                return true;
+            }
+            i += 1;
+        }
+    } else {
+        while i <= end {
+            let b = haystack[i];
+            if (b == first_lo || b == first_hi)
+                && haystack[i + 1..i + n].eq_ignore_ascii_case(rest)
+            {
+                return true;
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Lowercase `src` into a stack buffer when it fits (avoiding heap allocation for typical
+/// filenames/paths), falling back to a `String` for longer text.
+/// Marked `#[cold] #[inline(never)]` so the 512-byte stack buffer is never reserved on the
+/// hot path of `eval_filter` (e.g. `ext:` / `kind:` / `size:` / ASCII checks).
+#[cold]
+#[inline(never)]
+fn with_lowercased<R>(src: &str, f: impl FnOnce(&str) -> R) -> R {
+    let mut buf = [0u8; 512];
+    let mut len = 0usize;
+    for c in src.chars() {
+        if c.is_ascii() {
+            if len < buf.len() {
+                buf[len] = (c as u8).to_ascii_lowercase();
+                len += 1;
+            } else {
+                return f(&src.to_lowercase());
+            }
+        } else {
+            for lc in c.to_lowercase() {
+                let clen = lc.len_utf8();
+                if len + clen <= buf.len() {
+                    lc.encode_utf8(&mut buf[len..len + clen]);
+                    len += clen;
+                } else {
+                    return f(&src.to_lowercase());
+                }
+            }
+        }
+    }
+    let s = std::str::from_utf8(&buf[..len]).expect("valid utf-8");
+    f(s)
+}
+
+#[inline]
+fn str_contains_ci(haystack: &str, needle_lc: &str) -> bool {
+    if haystack.is_ascii() {
+        needle_lc.is_ascii() && ascii_contains_lc(haystack.as_bytes(), needle_lc.as_bytes())
+    } else {
+        with_lowercased(haystack, |lc| lc.contains(needle_lc))
+    }
+}
+
+#[inline]
+fn path_contains_ci(path: &std::path::Path, needle_lc: &str) -> bool {
+    match path.to_str() {
+        Some(s) => str_contains_ci(s, needle_lc),
+        None => {
+            let lossy = path.to_string_lossy();
+            str_contains_ci(&lossy, needle_lc)
+        }
+    }
+}
+
+#[inline]
+fn ascii_glob_match_lc(pattern_lc: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < text.len() {
+        if pi < pattern_lc.len()
+            && (pattern_lc[pi] == b'?' || pattern_lc[pi] == text[ti].to_ascii_lowercase())
+        {
+            pi += 1;
+            ti += 1;
+        } else if pi < pattern_lc.len() && pattern_lc[pi] == b'*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if let Some((sp, st)) = star {
+            pi = sp + 1;
+            ti = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern_lc.len() && pattern_lc[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pattern_lc.len()
+}
+
+#[inline]
+fn eval_filter(f: &Filter, e: &FileEntry) -> Option<bool> {
     let is_file = e.kind == EntryKind::File;
     Some(match f {
-        Filter::Text(t) => v.path_lc.contains(t.as_str()) || v.name_lc.contains(t.as_str()),
-        Filter::Name(t) => v.name_lc.contains(t.as_str()),
-        Filter::Glob(g) => glob_match(g, &v.name_lc),
-        Filter::Path(p) => v.path_lc.contains(p.as_str()),
         Filter::Ext(x) => is_file && e.ext == *x,
         Filter::Kind(k) => match k {
             KindFilter::File => is_file,
@@ -517,13 +648,17 @@ fn eval_filter(f: &Filter, v: &EntryView<'_>) -> Option<bool> {
             KindFilter::Link => e.kind == EntryKind::Link,
             KindFilter::Media(m) => is_file && e.media_kind() == *m,
         },
-        Filter::Regex(r) => r.is_match(&e.name),
         Filter::Size(c) => {
             if !is_file {
                 return None;
             }
             c.test(e.size)
         }
+        Filter::Text(t) => eval_text_filter(e, t),
+        Filter::Name(t) => str_contains_ci(&e.name, t),
+        Filter::Glob(g) => eval_glob_filter(&e.name, g),
+        Filter::Path(p) => path_contains_ci(&e.path, p),
+        Filter::Regex(r) => r.is_match(&e.name),
         Filter::Modified(r) | Filter::Date(r) => r.contains(system_time_ms(e.modified?)),
         Filter::Created(r) => r.contains(system_time_ms(e.created?)),
         Filter::Is(flag) => match flag {
@@ -538,31 +673,79 @@ fn eval_filter(f: &Filter, v: &EntryView<'_>) -> Option<bool> {
     })
 }
 
+#[inline(never)]
+fn eval_text_filter(e: &FileEntry, t: &str) -> bool {
+    str_contains_ci(&e.name, t) || path_contains_ci(&e.path, t)
+}
+
+#[inline(never)]
+fn eval_glob_filter(name: &str, g: &str) -> bool {
+    if name.is_ascii() {
+        g.is_ascii() && ascii_glob_match_lc(g.as_bytes(), name.as_bytes())
+    } else {
+        with_lowercased(name, |lc| glob_match(g, lc))
+    }
+}
+
 /// Case-sensitive glob (`*`, `?`) over chars; callers lowercase both sides.
 pub fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0, 0);
+    if pattern.is_ascii() && text.is_ascii() {
+        let p = pattern.as_bytes();
+        let t = text.as_bytes();
+        let (mut pi, mut ti) = (0, 0);
+        let mut star: Option<(usize, usize)> = None;
+        while ti < t.len() {
+            if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+                pi += 1;
+                ti += 1;
+            } else if pi < p.len() && p[pi] == b'*' {
+                star = Some((pi, ti));
+                pi += 1;
+            } else if let Some((sp, st)) = star {
+                pi = sp + 1;
+                ti = st + 1;
+                star = Some((sp, st + 1));
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == b'*' {
+            pi += 1;
+        }
+        return pi == p.len();
+    }
+    let mut pi = 0usize;
+    let mut ti = 0usize;
     let mut star: Option<(usize, usize)> = None;
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = Some((pi, ti));
-            pi += 1;
-        } else if let Some((sp, st)) = star {
+    while ti < text.len() {
+        let tc = text[ti..].chars().next().unwrap();
+        if pi < pattern.len() {
+            let pc = pattern[pi..].chars().next().unwrap();
+            if pc == '?' || pc == tc {
+                pi += pc.len_utf8();
+                ti += tc.len_utf8();
+                continue;
+            }
+            if pc == '*' {
+                star = Some((pi, ti));
+                pi += 1;
+                continue;
+            }
+        }
+        if let Some((sp, st)) = star {
+            let st_char = text[st..].chars().next().unwrap();
+            let next_st = st + st_char.len_utf8();
             pi = sp + 1;
-            ti = st + 1;
-            star = Some((sp, st + 1));
+            ti = next_st;
+            star = Some((sp, next_st));
         } else {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < pattern.len() && pattern.as_bytes()[pi] == b'*' {
         pi += 1;
     }
-    pi == p.len()
+    pi == pattern.len()
 }
 
 // ---------------------------------------------------------------------------
@@ -2059,5 +2242,26 @@ mod tests {
         for p in [PickState::None, PickState::Pick, PickState::Reject] {
             assert_eq!(PickState::from_i64(p.as_i64()), p);
         }
+    }
+
+    #[test]
+    fn fast_eval_matches_ascii_unicode_and_long_paths() {
+        let ascii = entry(r"D:\Shoots\2024\IMG_0421.CR3", 1024, EntryKind::File, 0);
+        assert!(q("ext:cr3 OR ext:jpg").matches_entry(&ascii));
+        assert!(!q("ext:jpg OR ext:png").matches_entry(&ascii));
+        assert!(q("name:img_0421").matches_entry(&ascii));
+        assert!(q("name:0421").matches_entry(&ascii));
+        assert!(q("IMG_????.cr3").matches_entry(&ascii));
+        assert!(!q("name:ärger").matches_entry(&ascii));
+        assert!(!q("ärger*").matches_entry(&ascii));
+
+        // Long Unicode path > 512 bytes exercises the heap fallback in `with_lowercased`.
+        let long_seg = "Ärger_東京_".repeat(45);
+        let long_path = format!(r"D:\{long_seg}\Фото_99.JPG");
+        let long_entry = entry(&long_path, 512, EntryKind::File, 0);
+        assert!(q("ärger_東京").matches_entry(&long_entry));
+        assert!(q("name:фото_99").matches_entry(&long_entry));
+        assert!(q("фото_*.jpg").matches_entry(&long_entry));
+        assert!(!q("name:missing").matches_entry(&long_entry));
     }
 }

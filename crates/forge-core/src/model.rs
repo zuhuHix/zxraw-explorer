@@ -100,32 +100,60 @@ pub const DOCUMENT_EXTS: &[&str] = &[
 ];
 
 pub fn media_kind_for_ext(ext: &str) -> MediaKind {
-    let e = ext;
-    if RAW_EXTS.contains(&e) {
-        MediaKind::Raw
-    } else if IMAGE_EXTS.contains(&e) {
-        MediaKind::Image
-    } else if VIDEO_EXTS.contains(&e) {
-        MediaKind::Video
-    } else if AUDIO_EXTS.contains(&e) {
-        MediaKind::Audio
-    } else if SIDECAR_EXTS.contains(&e) {
-        MediaKind::Sidecar
-    } else if ARCHIVE_EXTS.contains(&e) {
-        MediaKind::Archive
-    } else if PROJECT_EXTS.contains(&e) {
-        MediaKind::Project
-    } else if DOCUMENT_EXTS.contains(&e) {
-        MediaKind::Document
+    match ext {
+        "cr2" | "cr3" | "crw" | "nef" | "nrw" | "arw" | "srf" | "sr2" | "raf" | "orf" | "rw2"
+        | "dng" | "pef" | "srw" | "x3f" | "3fr" | "iiq" | "erf" | "kdc" | "mef" | "mos" | "mrw"
+        | "rwl" => MediaKind::Raw,
+        "jpg" | "jpeg" | "jpe" | "png" | "tif" | "tiff" | "webp" | "gif" | "bmp" | "heic"
+        | "heif" | "avif" | "jxl" | "psd" | "ico" | "jfif" => MediaKind::Image,
+        "mp4" | "m4v" | "mov" | "mkv" | "mxf" | "avi" | "webm" | "mts" | "m2ts" | "ts" | "wmv"
+        | "flv" | "mpg" | "mpeg" | "3gp" | "braw" | "r3d" | "insv" | "lrv" => MediaKind::Video,
+        "wav" | "mp3" | "flac" | "aac" | "m4a" | "ogg" | "opus" | "aif" | "aiff" | "wma"
+        | "bwf" => MediaKind::Audio,
+        "xmp" | "thm" | "pp3" | "dop" | "cos" | "on1" | "aae" => MediaKind::Sidecar,
+        "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "taz" | "bz2" | "tbz" | "tbz2" | "tb2"
+        | "xz" | "txz" | "zst" | "tzst" | "lz4" | "tlz4" | "br" => MediaKind::Archive,
+        "drp" | "prproj" | "aep" | "veg" | "blend" | "aup3" | "fcpxml" | "lrcat" | "cocatalog"
+        | "psb" | "afphoto" | "kdenlive" | "otio" | "edl" | "xml" => MediaKind::Project,
+        "pdf" | "txt" | "md" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "csv" | "rtf"
+        | "odt" | "json" => MediaKind::Document,
+        _ => MediaKind::Other,
+    }
+}
+
+/// Extract the lowercased extension (without dot) directly from a file name, matching
+/// [`ext_of`] semantics without re-parsing a full [`Path`].
+#[inline]
+pub fn ext_of_name(name: &str) -> String {
+    if name == "." || name == ".." {
+        return String::new();
+    }
+    let Some(dot) = name.rfind('.') else {
+        return String::new();
+    };
+    if dot == 0 {
+        return String::new();
+    }
+    let ext = &name[dot + 1..];
+    if ext.is_empty() {
+        return String::new();
+    }
+    if ext.bytes().any(|b| b.is_ascii_uppercase()) {
+        ext.to_ascii_lowercase()
     } else {
-        MediaKind::Other
+        ext.to_owned()
     }
 }
 
 pub fn ext_of(path: &Path) -> String {
-    path.extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default()
+    match path.extension() {
+        None => String::new(),
+        Some(e) => match e.to_str() {
+            Some(s) if !s.bytes().any(|b| b.is_ascii_uppercase()) => s.to_owned(),
+            Some(s) => s.to_ascii_lowercase(),
+            None => e.to_string_lossy().to_ascii_lowercase(),
+        },
+    }
 }
 
 /// Human-readable byte size (binary units, as Explorer does).
@@ -160,6 +188,54 @@ mod tests {
         assert_eq!(media_kind_for_ext("mxf"), MediaKind::Video);
         assert_eq!(media_kind_for_ext("xmp"), MediaKind::Sidecar);
         assert_eq!(media_kind_for_ext("weird"), MediaKind::Other);
+        for &e in RAW_EXTS {
+            assert_eq!(media_kind_for_ext(e), MediaKind::Raw, "{e}");
+        }
+        for &e in IMAGE_EXTS {
+            assert_eq!(media_kind_for_ext(e), MediaKind::Image, "{e}");
+        }
+        for &e in VIDEO_EXTS {
+            assert_eq!(media_kind_for_ext(e), MediaKind::Video, "{e}");
+        }
+        for &e in AUDIO_EXTS {
+            assert_eq!(media_kind_for_ext(e), MediaKind::Audio, "{e}");
+        }
+        for &e in SIDECAR_EXTS {
+            assert_eq!(media_kind_for_ext(e), MediaKind::Sidecar, "{e}");
+        }
+        for &e in ARCHIVE_EXTS {
+            assert_eq!(media_kind_for_ext(e), MediaKind::Archive, "{e}");
+        }
+        for &e in PROJECT_EXTS {
+            assert_eq!(media_kind_for_ext(e), MediaKind::Project, "{e}");
+        }
+        for &e in DOCUMENT_EXTS {
+            assert_eq!(media_kind_for_ext(e), MediaKind::Document, "{e}");
+        }
+    }
+
+    #[test]
+    fn ext_of_name_matches_ext_of() {
+        for name in [
+            "",
+            ".",
+            "..",
+            ".gitignore",
+            "..hidden",
+            "a.",
+            "a..",
+            "noext",
+            "photo.jpg",
+            "IMG_001.CR3",
+            "archive.tar.GZ",
+            "файл.TXT",
+        ] {
+            assert_eq!(
+                ext_of_name(name),
+                ext_of(Path::new(name)),
+                "mismatch for {name:?}"
+            );
+        }
     }
 
     #[test]

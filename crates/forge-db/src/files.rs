@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use forge_core::model::{EntryKind, FileEntry, MediaKind, ext_of, media_kind_for_ext};
+use forge_core::model::{EntryKind, FileEntry, MediaKind, ext_of_name, media_kind_for_ext};
 use forge_core::query::{ColorLabel, PickState};
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -437,21 +437,6 @@ pub(crate) fn upsert_files_tx(
     let mut ids = Vec::with_capacity(files.len());
     for f in files {
         let path = path_str(&f.path);
-        let name = f
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.clone());
-        let parent = f.path.parent().map(path_str).unwrap_or_default();
-        let (ext, media) = match f.kind {
-            EntryKind::File => {
-                let e = ext_of(&f.path);
-                let m = media_kind_for_ext(&e);
-                (e, m)
-            }
-            EntryKind::Link => (ext_of(&f.path), MediaKind::Other),
-            EntryKind::Dir => (String::new(), MediaKind::Other),
-        };
         let vol = match volume {
             Some(v) => v,
             None => vols.get(tx, &f.path)?,
@@ -461,18 +446,10 @@ pub(crate) fn upsert_files_tx(
         } else {
             0
         };
+        let kind_str = entry_kind_str(f.kind);
         if let Some(id) = unchanged
             .query_row(
-                params![
-                    now,
-                    scan_id,
-                    path,
-                    vol,
-                    entry_kind_str(f.kind),
-                    size,
-                    f.mtime,
-                    f.ctime
-                ],
+                params![now, scan_id, path, vol, kind_str, size, f.mtime, f.ctime],
                 |r| r.get::<_, i64>(0),
             )
             .optional()?
@@ -480,6 +457,21 @@ pub(crate) fn upsert_files_tx(
             ids.push(id);
             continue;
         }
+        let name = f
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.clone());
+        let parent = f.path.parent().map(path_str).unwrap_or_default();
+        let (ext, media) = match f.kind {
+            EntryKind::File => {
+                let e = ext_of_name(&name);
+                let m = media_kind_for_ext(&e);
+                (e, m)
+            }
+            EntryKind::Link => (ext_of_name(&name), MediaKind::Other),
+            EntryKind::Dir => (String::new(), MediaKind::Other),
+        };
         let id: i64 = st.query_row(
             params![
                 vol,
@@ -492,7 +484,7 @@ pub(crate) fn upsert_files_tx(
                 size,
                 f.mtime,
                 f.ctime,
-                entry_kind_str(f.kind),
+                kind_str,
                 media_kind_str(media),
                 now,
                 scan_id,
@@ -502,6 +494,220 @@ pub(crate) fn upsert_files_tx(
         ids.push(id);
     }
     Ok(ids)
+}
+
+/// Precomputed row payload built off the SQLite lock (e.g. on parallel scanner threads)
+/// so the single SQLite writer only binds and executes.
+pub(crate) struct PreparedFile {
+    pub path: String,
+    pub path_lc: String,
+    pub parent_path: String,
+    pub name: String,
+    pub name_lc: String,
+    pub ext: String,
+    pub size: i64,
+    pub mtime: Option<i64>,
+    pub ctime: Option<i64>,
+    pub kind: &'static str,
+    pub media_kind: &'static str,
+}
+
+impl PreparedFile {
+    pub(crate) fn new(
+        path: String,
+        parent_path: String,
+        name: String,
+        kind: EntryKind,
+        size: u64,
+        mtime: Option<i64>,
+        ctime: Option<i64>,
+    ) -> Self {
+        let (ext, media) = match kind {
+            EntryKind::File => {
+                let e = ext_of_name(&name);
+                let m = media_kind_for_ext(&e);
+                (e, m)
+            }
+            EntryKind::Link => (ext_of_name(&name), MediaKind::Other),
+            EntryKind::Dir => (String::new(), MediaKind::Other),
+        };
+        let path_lc = if path.is_ascii() {
+            path.to_ascii_lowercase()
+        } else {
+            path.to_lowercase()
+        };
+        let name_lc = if name.is_ascii() {
+            name.to_ascii_lowercase()
+        } else {
+            name.to_lowercase()
+        };
+        Self {
+            path,
+            path_lc,
+            parent_path,
+            name,
+            name_lc,
+            ext,
+            size: if kind == EntryKind::File { size as i64 } else { 0 },
+            mtime,
+            ctime,
+            kind: entry_kind_str(kind),
+            media_kind: media_kind_str(media),
+        }
+    }
+}
+
+/// Fast bulk insert for a fresh empty `files` table using multi-row INSERT statements (16 rows
+/// per statement) with explicit sequential rowids starting at `start_id`. Returns the next
+/// unused id and appends `(id, name_lc)` entries to the caller's packed [`NameIndex`] buffers.
+pub(crate) fn bulk_insert_fresh_tx(
+    tx: &Transaction<'_>,
+    rows: &[PreparedFile],
+    volume: VolumeId,
+    scan_id: i64,
+    start_id: i64,
+    name_buf: &mut Vec<u8>,
+    name_offsets: &mut Vec<u32>,
+    name_ids: &mut Vec<i64>,
+) -> Result<i64> {
+    const CHUNK: usize = 16;
+    let now = index_clock_stamp_tx(tx)?;
+
+    let mut multi_sql = String::from(
+        "INSERT INTO files(id, volume_id, path, path_lc, parent_path, name, name_lc, ext, size,
+                           mtime, ctime, kind, media_kind, indexed_at, present, seen_scan) VALUES ",
+    );
+    for i in 0..CHUNK {
+        if i > 0 {
+            multi_sql.push(',');
+        }
+        multi_sql.push_str("(?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)");
+    }
+    let mut multi_st = tx.prepare_cached(&multi_sql)?;
+    let mut single_st = tx.prepare_cached(
+        "INSERT INTO files(id, volume_id, path, path_lc, parent_path, name, name_lc, ext, size,
+                           mtime, ctime, kind, media_kind, indexed_at, present, seen_scan)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 1, ?15)",
+    )?;
+
+    let mut next_id = start_id;
+    let mut iter = rows.chunks_exact(CHUNK);
+    for chunk in iter.by_ref() {
+        let mut col = 1usize;
+        for f in chunk {
+            let id = next_id;
+            next_id += 1;
+            multi_st.raw_bind_parameter(col, id)?;
+            multi_st.raw_bind_parameter(col + 1, volume)?;
+            multi_st.raw_bind_parameter(col + 2, &f.path)?;
+            multi_st.raw_bind_parameter(col + 3, &f.path_lc)?;
+            multi_st.raw_bind_parameter(col + 4, &f.parent_path)?;
+            multi_st.raw_bind_parameter(col + 5, &f.name)?;
+            multi_st.raw_bind_parameter(col + 6, &f.name_lc)?;
+            multi_st.raw_bind_parameter(col + 7, &f.ext)?;
+            multi_st.raw_bind_parameter(col + 8, f.size)?;
+            multi_st.raw_bind_parameter(col + 9, f.mtime)?;
+            multi_st.raw_bind_parameter(col + 10, f.ctime)?;
+            multi_st.raw_bind_parameter(col + 11, f.kind)?;
+            multi_st.raw_bind_parameter(col + 12, f.media_kind)?;
+            multi_st.raw_bind_parameter(col + 13, now)?;
+            multi_st.raw_bind_parameter(col + 14, scan_id)?;
+            col += 15;
+
+            if name_buf.len() + f.name_lc.len() + 1 <= u32::MAX as usize {
+                name_offsets.push(name_buf.len() as u32);
+                name_ids.push(id);
+                name_buf.extend_from_slice(f.name_lc.as_bytes());
+                name_buf.push(0);
+            }
+        }
+        multi_st.raw_execute()?;
+    }
+    for f in iter.remainder() {
+        let id = next_id;
+        next_id += 1;
+        single_st.execute(params![
+            id,
+            volume,
+            f.path,
+            f.path_lc,
+            f.parent_path,
+            f.name,
+            f.name_lc,
+            f.ext,
+            f.size,
+            f.mtime,
+            f.ctime,
+            f.kind,
+            f.media_kind,
+            now,
+            scan_id,
+        ])?;
+        if name_buf.len() + f.name_lc.len() + 1 <= u32::MAX as usize {
+            name_offsets.push(name_buf.len() as u32);
+            name_ids.push(id);
+            name_buf.extend_from_slice(f.name_lc.as_bytes());
+            name_buf.push(0);
+        }
+    }
+    Ok(next_id)
+}
+
+/// Fast bulk insert/upsert for the indexer when rows are known to be new or changed (no
+/// `unchanged` probe and no `RETURNING id`).
+pub(crate) fn bulk_upsert_prepared_tx(
+    tx: &Transaction<'_>,
+    rows: &[PreparedFile],
+    volume: VolumeId,
+    scan_id: i64,
+    fresh_empty: bool,
+) -> Result<()> {
+    let now = index_clock_stamp_tx(tx)?;
+    let _ = fresh_empty;
+    let mut st = tx.prepare_cached(
+        "INSERT INTO files(volume_id, path, path_lc, parent_path, name, name_lc, ext, size,
+                           mtime, ctime, kind, media_kind, indexed_at, present, seen_scan)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, ?14)
+         ON CONFLICT(path) DO UPDATE SET
+             volume_id = excluded.volume_id,
+             path = excluded.path,
+             path_lc = excluded.path_lc,
+             parent_path = excluded.parent_path,
+             name = excluded.name,
+             name_lc = excluded.name_lc,
+             ext = excluded.ext,
+             partial_hash = CASE WHEN files.size = excluded.size AND files.mtime IS excluded.mtime
+                                 THEN files.partial_hash END,
+             full_hash = CASE WHEN files.size = excluded.size AND files.mtime IS excluded.mtime
+                              THEN files.full_hash END,
+             size = excluded.size,
+             mtime = excluded.mtime,
+             ctime = excluded.ctime,
+             kind = excluded.kind,
+             media_kind = excluded.media_kind,
+             indexed_at = excluded.indexed_at,
+             present = 1,
+             seen_scan = COALESCE(excluded.seen_scan, files.seen_scan)",
+    )?;
+    for f in rows {
+        st.execute(params![
+            volume,
+            f.path,
+            f.path_lc,
+            f.parent_path,
+            f.name,
+            f.name_lc,
+            f.ext,
+            f.size,
+            f.mtime,
+            f.ctime,
+            f.kind,
+            f.media_kind,
+            now,
+            scan_id,
+        ])?;
+    }
+    Ok(())
 }
 
 /// Mark `dir` itself (if `include_self`) and everything below it as not present.
@@ -581,7 +787,9 @@ impl Db {
     /// Insert or refresh many rows in one transaction; volumes are resolved from each
     /// path's root. Returns ids in input order.
     pub fn upsert_files(&self, files: &[NewFile]) -> Result<Vec<FileId>> {
-        self.with_tx(|tx| upsert_files_tx(tx, files, None, None, &mut VolumeCache::new()))
+        let out = self.with_tx(|tx| upsert_files_tx(tx, files, None, None, &mut VolumeCache::new()))?;
+        self.bump_files_gen();
+        Ok(out)
     }
 
     /// Like [`Db::upsert_files`] with an explicit volume for all rows.
@@ -590,7 +798,9 @@ impl Db {
         volume: VolumeId,
         files: &[NewFile],
     ) -> Result<Vec<FileId>> {
-        self.with_tx(|tx| upsert_files_tx(tx, files, Some(volume), None, &mut VolumeCache::new()))
+        let out = self.with_tx(|tx| upsert_files_tx(tx, files, Some(volume), None, &mut VolumeCache::new()))?;
+        self.bump_files_gen();
+        Ok(out)
     }
 
     /// Convenience for listing results.
@@ -658,7 +868,7 @@ impl Db {
     /// Delete offline rows. With `keep_annotated`, rows that carry a rating/label/pick/
     /// notes, tags or collection membership are kept so they can still be relinked.
     pub fn purge_offline(&self, keep_annotated: bool) -> Result<u64> {
-        self.with_conn(|c| {
+        let n = self.with_conn(|c| {
             let sql = if keep_annotated {
                 "DELETE FROM files WHERE present = 0
                    AND NOT EXISTS (SELECT 1 FROM annotations a WHERE a.file_id = files.id
@@ -669,7 +879,11 @@ impl Db {
                 "DELETE FROM files WHERE present = 0"
             };
             Ok(c.execute(sql, [])? as u64)
-        })
+        })?;
+        if n > 0 {
+            self.bump_files_gen();
+        }
+        Ok(n)
     }
 
     /// Rewrite the path prefix `old` → `new` for a folder (and everything below it) or a
@@ -680,7 +894,11 @@ impl Db {
     /// Rewritten rows are marked present only when their destination exists on disk. Missing
     /// targets are listed in `offline_paths`.
     pub fn relink(&self, old: &Path, new: &Path, volume: Option<VolumeId>) -> Result<RelinkReport> {
-        self.with_tx(|tx| relink_tx(tx, old, new, volume))
+        let out = self.with_tx(|tx| relink_tx(tx, old, new, volume))?;
+        if out.moved > 0 || out.merged > 0 {
+            self.bump_files_gen();
+        }
+        Ok(out)
     }
 
     /// Several renames or moves made together (a batch rename), applied as one set in one
@@ -728,6 +946,11 @@ impl Db {
                 report.offline_paths.extend(part.offline_paths);
             }
             Ok(report)
+        })
+        .inspect(|r| {
+            if r.moved > 0 || r.merged > 0 {
+                self.bump_files_gen();
+            }
         })
     }
 

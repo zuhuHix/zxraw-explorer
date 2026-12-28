@@ -28,6 +28,7 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::cloud;
 use crate::error::{CoreError, Result};
+#[cfg(windows)]
 use crate::listing::live_file_size;
 
 /// Totals of everything below one folder.
@@ -197,6 +198,7 @@ struct Queue {
 struct Walk<'a> {
     cache: &'a dyn SizeCache,
     cancel: &'a CancelToken,
+    #[cfg_attr(not(windows), allow(dead_code))]
     network: bool,
     queue: Mutex<Queue>,
     ready: Condvar,
@@ -272,6 +274,7 @@ impl Walk<'_> {
         node.pending
             .store(scan.subdirs.len() + 1, Ordering::Release);
         if !scan.subdirs.is_empty() {
+            let count = scan.subdirs.len();
             let mut queue = self.queue.lock();
             for path in scan.subdirs {
                 queue.items.push_back(Arc::new(Node {
@@ -282,7 +285,11 @@ impl Walk<'_> {
                 }));
             }
             drop(queue);
-            self.ready.notify_all();
+            if count == 1 {
+                self.ready.notify_one();
+            } else {
+                self.ready.notify_all();
+            }
         }
         self.complete_one(node);
     }
@@ -361,8 +368,9 @@ impl Walk<'_> {
         }
         totals.files = totals.files.saturating_add(1);
         // A non-zero listed size is always right (live_file_size would return it as is), so
-        // only a 0-byte entry needs its path, and online-only placeholders keep their listed
-        // size without being opened.
+        // only a 0-byte entry needs its path on Windows, and online-only placeholders keep their
+        // listed size without being opened. On Unix, stat already reads the live inode size.
+        #[cfg(windows)]
         let bytes = if entry.size == 0 {
             let path = dir.join(&entry.name);
             let online_only =
@@ -371,6 +379,8 @@ impl Walk<'_> {
         } else {
             entry.size
         };
+        #[cfg(not(windows))]
+        let bytes = entry.size;
         totals.add_bytes(bytes);
     }
 }
@@ -460,14 +470,136 @@ fn enumerate(dir: &Path, f: &mut dyn FnMut(RawEntry) -> bool) -> io::Result<bool
     Ok(complete)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn enumerate(dir: &Path, f: &mut dyn FnMut(RawEntry) -> bool) -> io::Result<bool> {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, StatxFlags, open, statat, statx};
+    use std::os::unix::ffi::OsStringExt;
+
+    let dir_fd = open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
+    let stat_fd = rustix::io::dup(&dir_fd)
+        .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
+    let mut rd = Dir::new(dir_fd).map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
+    let mut use_statx = true;
+
+    while let Some(item) = rd.next() {
+        let Ok(entry) = item else {
+            return Ok(false);
+        };
+        let raw_name = entry.file_name();
+        let bytes = raw_name.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        let ft = entry.file_type();
+        let (is_dir, is_link, size) = match ft {
+            FileType::Symlink => (false, true, 0),
+            FileType::Directory => (true, false, 0),
+            FileType::RegularFile => {
+                let sz = if use_statx {
+                    match statx(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::SIZE) {
+                        Ok(stx) => stx.stx_size,
+                        Err(rustix::io::Errno::NOSYS) => {
+                            use_statx = false;
+                            match statat(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
+                                Ok(st) => st.st_size.max(0) as u64,
+                                Err(_) => return Ok(false),
+                            }
+                        }
+                        Err(_) => return Ok(false),
+                    }
+                } else {
+                    match statat(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
+                        Ok(st) => st.st_size.max(0) as u64,
+                        Err(_) => return Ok(false),
+                    }
+                };
+                (false, false, sz)
+            }
+            _ => {
+                // Unknown d_type (e.g. XFS/FUSE/older NFS) or special file: fall back to stat.
+                if use_statx {
+                    match statx(
+                        &stat_fd,
+                        raw_name,
+                        AtFlags::SYMLINK_NOFOLLOW,
+                        StatxFlags::TYPE | StatxFlags::SIZE,
+                    ) {
+                        Ok(stx) => {
+                            let mode_ft = FileType::from_raw_mode(u32::from(stx.stx_mode));
+                            let is_dir = mode_ft == FileType::Directory;
+                            let is_link = mode_ft == FileType::Symlink;
+                            (is_dir, is_link, if is_dir || is_link { 0 } else { stx.stx_size })
+                        }
+                        Err(rustix::io::Errno::NOSYS) => {
+                            use_statx = false;
+                            match statat(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
+                                Ok(st) => {
+                                    let mode_ft = FileType::from_raw_mode(st.st_mode);
+                                    let is_dir = mode_ft == FileType::Directory;
+                                    let is_link = mode_ft == FileType::Symlink;
+                                    (
+                                        is_dir,
+                                        is_link,
+                                        if is_dir || is_link {
+                                            0
+                                        } else {
+                                            st.st_size.max(0) as u64
+                                        },
+                                    )
+                                }
+                                Err(_) => return Ok(false),
+                            }
+                        }
+                        Err(_) => return Ok(false),
+                    }
+                } else {
+                    match statat(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
+                        Ok(st) => {
+                            let mode_ft = FileType::from_raw_mode(st.st_mode);
+                            let is_dir = mode_ft == FileType::Directory;
+                            let is_link = mode_ft == FileType::Symlink;
+                            (
+                                is_dir,
+                                is_link,
+                                if is_dir || is_link {
+                                    0
+                                } else {
+                                    st.st_size.max(0) as u64
+                                },
+                            )
+                        }
+                        Err(_) => return Ok(false),
+                    }
+                }
+            }
+        };
+        let raw = RawEntry {
+            name: OsString::from_vec(bytes.to_vec()),
+            attributes: 0,
+            size,
+            is_dir,
+            is_link,
+        };
+        if !f(raw) {
+            break;
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn enumerate(dir: &Path, f: &mut dyn FnMut(RawEntry) -> bool) -> io::Result<bool> {
     enumerate_std(dir, f)
 }
 
-/// The portable enumerator: `read_dir`. On Windows only the tests use it, to check the
-/// `FindFirstFileExW` path against it.
-#[cfg_attr(windows, allow(dead_code))]
+/// The portable enumerator: `read_dir`. On Windows and Linux only the tests use it, to check
+/// the native fast path against it.
+#[cfg_attr(any(windows, target_os = "linux"), allow(dead_code))]
 fn enumerate_std(dir: &Path, f: &mut dyn FnMut(RawEntry) -> bool) -> io::Result<bool> {
     for entry in std::fs::read_dir(dir)? {
         let Ok(entry) = entry else {
@@ -476,12 +608,14 @@ fn enumerate_std(dir: &Path, f: &mut dyn FnMut(RawEntry) -> bool) -> io::Result<
         let (Ok(file_type), Ok(md)) = (entry.file_type(), entry.metadata()) else {
             return Ok(false);
         };
+        let is_dir = file_type.is_dir();
+        let is_link = file_type.is_symlink();
         let raw = RawEntry {
             name: entry.file_name(),
             attributes: cloud::metadata_attributes(&md),
-            size: md.len(),
-            is_dir: file_type.is_dir(),
-            is_link: file_type.is_symlink(),
+            size: if is_dir || is_link { 0 } else { md.len() },
+            is_dir,
+            is_link,
         };
         if !f(raw) {
             break;

@@ -73,13 +73,14 @@ pub fn partial_hash(path: &Path) -> Result<u64> {
     let mut h = Xxh3::new();
     h.update(&size.to_le_bytes());
     let io = |e| CoreError::io(path, e);
+    if size == 0 {
+        return Ok(h.digest());
+    }
     if size <= PARTIAL_BYTES * 2 {
-        let mut all = Vec::with_capacity(size as usize);
-        f.read_to_end(&mut all).map_err(io)?;
-        h.update(&all);
+        let mut buf = vec![0u8; size as usize];
+        let n = read_up_to(&mut f, &mut buf).map_err(io)?;
+        h.update(&buf[..n]);
     } else {
-        // Only large files need the 64 KiB window; small ones (the common case in bulk
-        // duplicate scans) skip allocating and zeroing it.
         let mut buf = vec![0u8; PARTIAL_BYTES as usize];
         f.read_exact(&mut buf).map_err(io)?;
         h.update(&buf);
@@ -88,6 +89,106 @@ pub fn partial_hash(path: &Path) -> Result<u64> {
         h.update(&buf);
     }
     Ok(h.digest())
+}
+
+/// Like [`partial_hash`], reusing a caller-provided scratch buffer (ideally `2 * PARTIAL_BYTES`
+/// = 128 KiB) to avoid per-file heap allocations and extra `read()` EOF syscalls during bulk
+/// duplicate scans.
+pub fn partial_hash_with_buf(path: &Path, buf: &mut [u8]) -> Result<u64> {
+    let mut f = File::open(path).map_err(|e| CoreError::io(path, e))?;
+    let size = f.metadata().map_err(|e| CoreError::io(path, e))?.len();
+    let mut h = Xxh3::new();
+    h.update(&size.to_le_bytes());
+    let io = |e| CoreError::io(path, e);
+    if size == 0 {
+        return Ok(h.digest());
+    }
+    if size <= PARTIAL_BYTES * 2 {
+        let target = size as usize;
+        if buf.len() >= target {
+            let n = read_up_to(&mut f, &mut buf[..target]).map_err(io)?;
+            h.update(&buf[..n]);
+        } else {
+            let mut remaining = target;
+            while remaining > 0 {
+                let want = remaining.min(buf.len());
+                let n = read_up_to(&mut f, &mut buf[..want]).map_err(io)?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+                remaining -= n;
+            }
+        }
+    } else {
+        let chunk = PARTIAL_BYTES as usize;
+        if buf.len() >= chunk {
+            let slice = &mut buf[..chunk];
+            f.read_exact(slice).map_err(io)?;
+            h.update(slice);
+            f.seek(SeekFrom::End(-(PARTIAL_BYTES as i64))).map_err(io)?;
+            f.read_exact(slice).map_err(io)?;
+            h.update(slice);
+        } else {
+            let mut tmp = vec![0u8; chunk];
+            f.read_exact(&mut tmp).map_err(io)?;
+            h.update(&tmp);
+            f.seek(SeekFrom::End(-(PARTIAL_BYTES as i64))).map_err(io)?;
+            f.read_exact(&mut tmp).map_err(io)?;
+            h.update(&tmp);
+        }
+    }
+    Ok(h.digest())
+}
+
+/// Fast path of [`partial_hash_with_buf`] when the caller already knows the file's size from
+/// a preceding directory scan. Avoids the `fstat` syscall for small files (`<= 128 KiB`); if
+/// the observed length differs from `expected_size` (concurrent edit), falls back cleanly to
+/// [`partial_hash_with_buf`].
+pub fn partial_hash_known_size(path: &Path, expected_size: u64, buf: &mut [u8]) -> Result<u64> {
+    if expected_size > PARTIAL_BYTES * 2 || expected_size == 0 || buf.len() <= expected_size as usize
+    {
+        return partial_hash_with_buf(path, buf);
+    }
+    let mut f = File::open(path).map_err(|e| CoreError::io(path, e))?;
+    let io = |e| CoreError::io(path, e);
+    let want = expected_size as usize;
+    // Try a single `read()` for `want + 1` bytes: on local regular files of `want` bytes, the
+    // kernel returns `want` on the first call (confirming EOF without a second `read()`).
+    let first = loop {
+        match f.read(&mut buf[..want + 1]) {
+            Ok(n) => break n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io(e)),
+        }
+    };
+    let n = if first == want {
+        first
+    } else if first < want {
+        first + read_up_to(&mut f, &mut buf[first..want + 1]).map_err(io)?
+    } else {
+        first
+    };
+    if n != want {
+        return partial_hash_with_buf(path, buf);
+    }
+    let mut h = Xxh3::new();
+    h.update(&expected_size.to_le_bytes());
+    h.update(&buf[..want]);
+    Ok(h.digest())
+}
+
+fn read_up_to(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match f.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
 }
 
 /// Lowercase hex encoding.
@@ -734,5 +835,29 @@ mod tests {
             verify_manifest_with(&mpath, &cancel, None, OnlineOnlyPolicy::Download).unwrap();
         assert_eq!(report.ok, vec!["a.txt".to_string()]);
         cloud::clear_simulated_online_only(&mpath);
+    }
+
+    #[test]
+    fn partial_hash_with_buf_matches_partial_hash() {
+        let d = tempfile::tempdir().unwrap();
+        let sizes = [
+            0usize,
+            1,
+            512,
+            PARTIAL_BYTES as usize,
+            (PARTIAL_BYTES * 2) as usize,
+            (PARTIAL_BYTES * 2) as usize + 1,
+            300_000,
+        ];
+        let mut big_buf = vec![0u8; (PARTIAL_BYTES * 2) as usize];
+        let mut small_buf = vec![0u8; 4096];
+        for size in sizes {
+            let p = d.path().join(format!("f_{size}.bin"));
+            let data: Vec<u8> = (0..size).map(|i| ((i * 37 + 13) % 251) as u8).collect();
+            fs::write(&p, &data).unwrap();
+            let expected = partial_hash(&p).unwrap();
+            assert_eq!(partial_hash_with_buf(&p, &mut big_buf).unwrap(), expected);
+            assert_eq!(partial_hash_with_buf(&p, &mut small_buf).unwrap(), expected);
+        }
     }
 }
