@@ -413,7 +413,12 @@ pub(super) fn step(
             let want = match one(args)? {
                 "details" => ViewMode::Details,
                 "grid" => ViewMode::Grid,
-                other => return Err(format!("expected `details` or `grid`, not `{other}`")),
+                "columns" => ViewMode::Columns,
+                other => {
+                    return Err(format!(
+                        "expected `details`, `grid` or `columns`, not `{other}`"
+                    ));
+                }
             };
             let found = app.pane().view;
             if found == want {

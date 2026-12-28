@@ -580,13 +580,28 @@ fn paint_page_outline(painter: &egui::Painter, center: Pos2, s: f32, st: Stroke)
     ));
 }
 
-/// Crisp toolbar vector icon button (`28 × 28`, 8px radius, quiet hover/active state).
-pub fn button(ui: &mut Ui, icon: Icon, selected: bool, enabled: bool) -> egui::Response {
+/// Crisp toolbar vector icon button (`28 × 28`, 8px radius, quiet hover/active state)
+/// with AccessKit button semantics and keyboard focus/activation support.
+pub fn button(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
     let p = theme::palette(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(
         vec2(28.0, 28.0),
         if enabled { Sense::click() } else { Sense::hover() },
     );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    resp.ctx.accesskit_node_builder(resp.id, |node| {
+        node.set_role(egui::accesskit::Role::Button);
+        node.set_label(label);
+        if selected {
+            node.set_toggled(egui::accesskit::Toggled::True);
+        }
+    });
     let bg = if !enabled {
         Color32::TRANSPARENT
     } else if selected {
@@ -601,7 +616,14 @@ pub fn button(ui: &mut Ui, icon: Icon, selected: bool, enabled: bool) -> egui::R
     if bg != Color32::TRANSPARENT {
         ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
     }
-    if selected && enabled {
+    if resp.has_focus() && enabled {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(1.5, p.focus),
+            egui::StrokeKind::Inside,
+        );
+    } else if selected && enabled {
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(8),
@@ -609,8 +631,9 @@ pub fn button(ui: &mut Ui, icon: Icon, selected: bool, enabled: bool) -> egui::R
             egui::StrokeKind::Inside,
         );
     }
+    let disabled_alpha = if p.dark { 0.45 } else { 0.55 };
     let fg = if !enabled {
-        p.text_muted.gamma_multiply(0.45)
+        p.text_muted.gamma_multiply(disabled_alpha)
     } else if selected {
         p.accent_soft_text
     } else if resp.hovered() {
@@ -624,7 +647,7 @@ pub fn button(ui: &mut Ui, icon: Icon, selected: bool, enabled: bool) -> egui::R
 
 /// Compact segmented icon control (e.g. Details | Grid | Columns) in a single recessed track.
 /// Always presents items in canonical left-to-right order without stretching inside a
-/// right-to-left toolbar.
+/// right-to-left toolbar, with full AccessKit button semantics.
 pub fn segmented<const N: usize>(ui: &mut Ui, items: [(Icon, &str, bool); N]) -> Option<usize> {
     let p = theme::palette(ui.ctx());
     let mut clicked = None;
@@ -644,18 +667,35 @@ pub fn segmented<const N: usize>(ui: &mut Ui, items: [(Icon, &str, bool); N]) ->
                 for idx in indices {
                     let (icon, tip, selected) = items[idx];
                     let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 24.0), Sense::click());
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip)
+                    });
+                    resp.ctx.accesskit_node_builder(resp.id, |node| {
+                        node.set_role(egui::accesskit::Role::Button);
+                        node.set_label(tip);
+                        node.set_selected(selected);
+                    });
                     if selected {
                         ui.painter()
                             .rect_filled(rect, CornerRadius::same(6), p.accent_soft);
+                    } else if resp.hovered() {
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::same(6), p.hover);
+                    }
+                    if resp.has_focus() {
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(6),
+                            Stroke::new(1.5, p.focus),
+                            egui::StrokeKind::Inside,
+                        );
+                    } else if selected {
                         ui.painter().rect_stroke(
                             rect,
                             CornerRadius::same(6),
                             Stroke::new(1.0, p.accent.gamma_multiply(0.4)),
                             egui::StrokeKind::Inside,
                         );
-                    } else if resp.hovered() {
-                        ui.painter()
-                            .rect_filled(rect, CornerRadius::same(6), p.hover);
                     }
                     let fg = if selected {
                         p.accent_soft_text

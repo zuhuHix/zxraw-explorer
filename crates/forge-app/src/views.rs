@@ -971,16 +971,31 @@ fn handle_focused_view_keys(
     if key_state.capturing {
         return;
     }
+    let typing_filters = crate::pane::typing_filters(ui.ctx());
     // The app's global handler treats every focused widget as a text field. Keep its
     // shortcuts and cursor navigation available while an accessible row/tile owns focus.
     let mut seen_commands = Vec::new();
     ui.ctx().input_mut(|input| {
         for command in Cmd::ALL {
-            if let Some(shortcut) = command.binding(&key_state.overrides)
-                && consume_exact_shortcut(input, &shortcut)
-                && !seen_commands.contains(command)
-            {
-                seen_commands.push(*command);
+            if let Some(shortcut) = command.binding(&key_state.overrides) {
+                let plain_space =
+                    shortcut.modifiers.is_none() && shortcut.logical_key == egui::Key::Space;
+                if *command == Cmd::QuickLook && typing_filters && plain_space {
+                    continue;
+                }
+                if consume_exact_shortcut(input, &shortcut) && !seen_commands.contains(command) {
+                    if *command == Cmd::QuickLook && plain_space {
+                        let mut stripped = false;
+                        input.events.retain(|ev| match ev {
+                            egui::Event::Text(t) if !stripped && t == " " => {
+                                stripped = true;
+                                false
+                            }
+                            _ => true,
+                        });
+                    }
+                    seen_commands.push(*command);
+                }
             }
         }
         input.events.retain(|event| match event {
@@ -1354,7 +1369,13 @@ pub fn details(
     let (header_rect, _) = ui.allocate_exact_size(vec2(header_width, row_h), Sense::hover());
     let header_painter = ui.painter_at(header_rect);
     let palette = theme::palette(ui.ctx());
-    header_painter.rect_filled(header_rect, 6.0, palette.header);
+    let header_radius = egui::CornerRadius {
+        nw: 6,
+        ne: 6,
+        sw: 0,
+        se: 0,
+    };
+    header_painter.rect_filled(header_rect, header_radius, palette.header);
     header_painter.hline(
         header_rect.x_range(),
         header_rect.bottom() - 0.5,
@@ -1366,7 +1387,13 @@ pub fn details(
         let response = ui.interact(rect, id.with(("hdr", index)), Sense::click());
         remember_accessible_focus(ui, id, &response);
         if response.hovered() {
-            header_painter.rect_filled(rect, 6.0, palette.hover);
+            let col_radius = egui::CornerRadius {
+                nw: if index == 0 { 6 } else { 0 },
+                ne: if index + 1 == columns.len() { 6 } else { 0 },
+                sw: 0,
+                se: 0,
+            };
+            header_painter.rect_filled(rect, col_radius, palette.hover);
         }
         let sorted = column.sort.is_some_and(|key| pane.sort.key == key);
         let right_aligned = matches!(column.label, "Size" | "Rating" | "Compressed" | "Ratio");

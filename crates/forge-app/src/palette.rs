@@ -64,6 +64,7 @@ pub fn fuzzy_score(hay: &str, needle: &str) -> Option<i32> {
 }
 
 /// Highlighted label `LayoutJob` emphasizing subsequence match characters in the accent colour.
+/// Handles multi-codepoint Unicode lowercasing (e.g. `İ` -> `i\u{307}`).
 fn highlighted_label(
     text: &str,
     needle: &str,
@@ -81,13 +82,12 @@ fn highlighted_label(
     let mut buf = String::new();
     let mut buf_hit = false;
     for ch in text.chars() {
-        let hit = ni < need.len()
-            && ch
-                .to_lowercase()
-                .next()
-                .is_some_and(|lc| lc == need[ni]);
-        if hit {
-            ni += 1;
+        let mut hit = false;
+        for lc in ch.to_lowercase() {
+            if ni < need.len() && lc == need[ni] {
+                ni += 1;
+                hit = true;
+            }
         }
         if !buf.is_empty() && hit != buf_hit {
             let col = if buf_hit { accent } else { base };
@@ -110,6 +110,11 @@ fn icon_for_cmd(c: Cmd) -> Icon {
         Cmd::Forward => Icon::Forward,
         Cmd::Up => Icon::Up,
         Cmd::Refresh => Icon::Refresh,
+        Cmd::Open => Icon::Folder,
+        Cmd::NewTab => Icon::Plus,
+        Cmd::CloseTab => Icon::Close,
+        Cmd::NextTab => Icon::ChevronRight,
+        Cmd::PrevTab => Icon::ChevronLeft,
         Cmd::ViewDetails => Icon::ViewDetails,
         Cmd::ViewGrid => Icon::ViewGrid,
         Cmd::ViewColumns => Icon::ViewColumns,
@@ -227,11 +232,11 @@ impl Palette {
             .show(ctx, |ui| {
                 ui.set_width(544.0);
 
-                // Search input row with leading vector search icon.
+                // Search input row with leading vector search icon (6px nested radius).
                 Frame::new()
                     .fill(p.sunken)
                     .stroke(Stroke::new(1.0, p.card_border))
-                    .corner_radius(CornerRadius::same(8))
+                    .corner_radius(CornerRadius::same(6))
                     .inner_margin(Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -274,10 +279,11 @@ impl Palette {
                     });
                     ui.add_space(12.0);
                 } else {
+                    // Exact 10 rows × 32px + 9 gaps × 4px = 356px (no clipped row at bottom).
                     egui::ScrollArea::vertical()
-                        .max_height(352.0)
+                        .max_height(356.0)
                         .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.spacing_mut().item_spacing.y = 4.0;
                             if jump_mode {
                                 for (i, (_, idx)) in jump_items.iter().enumerate() {
                                     let j = &jumps[*idx];
@@ -442,7 +448,7 @@ impl Palette {
 
 #[cfg(test)]
 mod tests {
-    use super::fuzzy_score;
+    use super::{fuzzy_score, highlighted_label};
 
     #[test]
     fn fuzzy() {
@@ -453,5 +459,15 @@ mod tests {
             fuzzy_score("New tab", "nt").unwrap()
                 > fuzzy_score("Next tab", "nt").unwrap_or(-100) - 10
         );
+    }
+
+    #[test]
+    fn multi_codepoint_lowercase_highlights_cleanly() {
+        let base = egui::Color32::WHITE;
+        let accent = egui::Color32::BLUE;
+        // Turkish capital I with dot (`İ`) lowercases to `i` + `\u{307}` (2 codepoints).
+        let job = highlighted_label("İstanbul", "is", base, accent);
+        assert_eq!(job.text, "İstanbul");
+        assert!(job.sections.iter().any(|s| s.format.color == accent));
     }
 }

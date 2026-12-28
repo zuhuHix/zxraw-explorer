@@ -555,7 +555,8 @@ fn set_setting(app: &mut ZxrawApp, key: &str, value: &str) -> Result<(), String>
             app.settings.default_view.set(match value {
                 "details" => ViewMode::Details,
                 "grid" => ViewMode::Grid,
-                _ => return Err("default_view is details or grid".into()),
+                "columns" => ViewMode::Columns,
+                _ => return Err("default_view is details, grid or columns".into()),
             })
         }
         "thumb_size" => {

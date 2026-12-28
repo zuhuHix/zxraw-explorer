@@ -84,6 +84,7 @@ pub fn columns(
                         next_child,
                         total_h,
                         true,
+                        col_idx == 0,
                         &mut click_nav,
                         &mut out,
                     );
@@ -91,7 +92,7 @@ pub fn columns(
                 }
 
                 // 2. Active column (backed directly by `pane.entries` / `pane.visible`).
-                draw_active_column(ui, pane, focused, id, total_h, thumbs, &mut out);
+                draw_active_column(ui, pane, focused, id, total_h, active_idx == 0, thumbs, &mut out);
                 draw_column_divider(ui, total_h, palette.card_border);
 
                 // 3. Live child-peek column when the cursor rests on a folder/archive.
@@ -103,6 +104,7 @@ pub fn columns(
                         peek,
                         None,
                         total_h,
+                        false,
                         false,
                         &mut click_nav,
                         &mut out,
@@ -146,12 +148,26 @@ fn column_title(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-fn draw_column_header(ui: &mut Ui, width: f32, title: &str, count: Option<usize>, active: bool) {
+fn draw_column_header(
+    ui: &mut Ui,
+    width: f32,
+    title: &str,
+    count: Option<usize>,
+    active: bool,
+    round_nw: bool,
+    round_ne: bool,
+) {
     let palette = theme::palette(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(vec2(width, HEADER_H), Sense::hover());
     let painter = ui.painter_at(rect);
     let bg = if active { palette.header } else { palette.content };
-    painter.rect_filled(rect, 0.0, bg);
+    let radius = CornerRadius {
+        nw: if round_nw { 6 } else { 0 },
+        ne: if round_ne { 6 } else { 0 },
+        sw: 0,
+        se: 0,
+    };
+    painter.rect_filled(rect, radius, bg);
     painter.hline(
         rect.x_range(),
         rect.bottom() - 0.5,
@@ -199,17 +215,14 @@ fn draw_cached_column(
     active_child: Option<&Path>,
     total_h: f32,
     is_ancestor: bool,
+    is_first_col: bool,
     click_nav: &mut Option<(PathBuf, Option<String>)>,
     out: &mut Vec<ViewEvent>,
 ) {
     let palette = theme::palette(ui.ctx());
-    let entries: Vec<FileEntry> = pane
-        .column_visible_entries(dir)
-        .into_iter()
-        .cloned()
-        .collect();
+    let entries: Vec<&FileEntry> = pane.column_visible_entries(dir);
     let (loading, error) = match pane.column_listing(dir) {
-        Some(col) => (col.loading, col.error.clone()),
+        Some(col) => (col.loading, col.error.as_deref()),
         None => (true, None),
     };
     let count = (!loading && error.is_none()).then_some(entries.len());
@@ -219,7 +232,15 @@ fn draw_cached_column(
         Layout::top_down(Align::Min),
         |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            draw_column_header(ui, COLUMN_WIDTH, &column_title(dir), count, false);
+            draw_column_header(
+                ui,
+                COLUMN_WIDTH,
+                &column_title(dir),
+                count,
+                false,
+                is_first_col,
+                false,
+            );
 
             let list_h = (total_h - HEADER_H).max(40.0);
             if let Some(err) = error {
@@ -250,7 +271,7 @@ fn draw_cached_column(
                 .auto_shrink([false, false])
                 .show_rows(ui, ROW_H, entries.len(), |ui, range| {
                     for idx in range {
-                        let entry = &entries[idx];
+                        let entry = entries[idx];
                         let is_active_branch = active_child.is_some_and(|c| c == entry.path);
                         let (rect, resp) =
                             ui.allocate_exact_size(vec2(COLUMN_WIDTH, ROW_H), Sense::click());
@@ -269,11 +290,7 @@ fn draw_cached_column(
                             palette.text
                         };
                         let icon = icons::for_entry(entry);
-                        let icon_col = if is_active_branch {
-                            icons::color_for_entry(ui.ctx(), entry)
-                        } else {
-                            icons::color_for_entry(ui.ctx(), entry)
-                        };
+                        let icon_col = icons::color_for_entry(ui.ctx(), entry);
                         icons::paint(
                             &painter,
                             pos2(rect.left() + 18.0, rect.center().y),
@@ -284,7 +301,7 @@ fn draw_cached_column(
                         let is_dir = entry.kind == EntryKind::Dir
                             || (entry.kind == EntryKind::File
                                 && forge_core::archive::is_archive_name(&entry.path));
-                        let right_pad = if is_dir { 22.0 } else { 10.0 };
+                        let right_pad = if is_dir { 24.0 } else { 10.0 };
                         let name_left = rect.left() + 32.0;
                         let name_w = (rect.right() - right_pad - name_left).max(16.0);
                         let (galley, truncated) = views::truncated_galley(
@@ -302,7 +319,7 @@ fn draw_cached_column(
                         if is_dir {
                             icons::paint(
                                 &painter,
-                                pos2(rect.right() - 14.0, rect.center().y),
+                                pos2(rect.right() - 16.0, rect.center().y),
                                 9.0,
                                 Icon::ChevronRight,
                                 palette.text_muted,
@@ -338,12 +355,14 @@ fn draw_cached_column(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_active_column(
     ui: &mut Ui,
     pane: &mut Pane,
     focused: bool,
     id: egui::Id,
     total_h: f32,
+    is_first_col: bool,
     thumbs: &dyn ThumbProvider,
     out: &mut Vec<ViewEvent>,
 ) {
@@ -356,9 +375,23 @@ fn draw_active_column(
         Layout::top_down(Align::Min),
         |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            draw_column_header(ui, COLUMN_WIDTH, &column_title(&pane.path), count, true);
+            draw_column_header(
+                ui,
+                COLUMN_WIDTH,
+                &column_title(&pane.path),
+                count,
+                true,
+                is_first_col,
+                false,
+            );
 
             let list_h = (total_h - HEADER_H).max(40.0);
+            let bg = ui.interact(
+                Rect::from_min_size(ui.cursor().min, vec2(COLUMN_WIDTH, list_h)),
+                id.with("col-bg"),
+                Sense::click(),
+            );
+            crate::testhook::note_view_rect(ui, bg.rect);
             if n == 0 {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
@@ -371,6 +404,7 @@ fn draw_active_column(
                     };
                     ui.label(RichText::new(msg).small().color(palette.text_muted));
                 });
+                views::handle_background_interactions(ui, &bg, pane, out);
                 return;
             }
 
@@ -396,13 +430,6 @@ fn draw_active_column(
                 }
                 pane.scroll_to_cursor = false;
             }
-
-            let bg = ui.interact(
-                Rect::from_min_size(ui.cursor().min, vec2(COLUMN_WIDTH, list_h)),
-                id.with("col-bg"),
-                Sense::click(),
-            );
-            crate::testhook::note_view_rect(ui, bg.rect);
 
             let sa = scroll.show_rows(ui, ROW_H, n, |ui, range| {
                 for vis in range {
@@ -481,7 +508,7 @@ fn draw_active_column(
                     if is_dir {
                         icons::paint(
                             &painter,
-                            pos2(rect.right() - 14.0, rect.center().y),
+                            pos2(rect.right() - 16.0, rect.center().y),
                             9.0,
                             Icon::ChevronRight,
                             if selected {
@@ -490,7 +517,7 @@ fn draw_active_column(
                                 palette.text_muted
                             },
                         );
-                        right_edge -= 14.0;
+                        right_edge -= 16.0;
                     }
                     if let Some(badge) = git {
                         let w = crate::git_status::paint_badge(
@@ -569,7 +596,7 @@ fn draw_preview_column(
         Layout::top_down(Align::Min),
         |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            draw_column_header(ui, width, "Preview", None, false);
+            draw_column_header(ui, width, "Preview", None, false, false, true);
 
             let body_h = (total_h - HEADER_H).max(80.0);
             egui::ScrollArea::vertical()

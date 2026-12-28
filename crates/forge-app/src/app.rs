@@ -634,6 +634,12 @@ impl ZxrawApp {
             }
             TogglePreview => self.show_preview = !self.show_preview,
             QuickLook => {
+                if self.viewer.is_some()
+                    || self.palette.is_some()
+                    || crate::actions::modal_open(self)
+                {
+                    return;
+                }
                 let mut ql = std::mem::take(&mut self.quicklook);
                 ql.toggle(self.pane_mut());
                 self.quicklook = ql;
@@ -768,6 +774,7 @@ impl ZxrawApp {
         let widget_focus = focused.is_some() && !text_focus;
         let mut cmds = Vec::new();
         let overrides = &self.settings.keybindings;
+        let typing_filters = *self.settings.list_typing == crate::settings::ListTyping::Filter;
         ctx.input_mut(|i| {
             for &c in Cmd::ALL {
                 if let Some(sc) = c.binding(overrides) {
@@ -779,7 +786,16 @@ impl ZxrawApp {
                     if widget_focus && is_widget_key(&sc) {
                         continue;
                     }
+                    if should_skip_quicklook_space(c, &sc, typing_filters) {
+                        continue;
+                    }
                     if consume_exact(i, &sc) {
+                        if c == Cmd::QuickLook
+                            && sc.modifiers.is_none()
+                            && sc.logical_key == Key::Space
+                        {
+                            strip_one_space_text(i);
+                        }
                         cmds.push(c);
                     }
                 }
@@ -990,7 +1006,7 @@ impl ZxrawApp {
                 });
                 if selected
                     && self.tabs.len() > 1
-                    && icons::button(ui, Icon::Close, false, true)
+                    && icons::button(ui, Icon::Close, "Close tab", false, true)
                         .on_hover_text("Close tab")
                         .clicked()
                 {
@@ -1003,7 +1019,7 @@ impl ZxrawApp {
             if let Some(i) = close {
                 self.close_tab(i);
             }
-            if icons::button(ui, Icon::Plus, false, true)
+            if icons::button(ui, Icon::Plus, "New tab", false, true)
                 .on_hover_text(crate::commands::tooltip(
                     "New tab",
                     Cmd::NewTab,
@@ -1023,7 +1039,7 @@ impl ZxrawApp {
             let p = self.pane();
             let (cb, cf) = (p.can_back(), p.can_forward());
             ui.spacing_mut().item_spacing.x = 4.0;
-            if icons::button(ui, Icon::Back, false, cb)
+            if icons::button(ui, Icon::Back, "Back", false, cb)
                 .on_hover_text(crate::commands::tooltip(
                     "Back",
                     Cmd::Back,
@@ -1033,7 +1049,7 @@ impl ZxrawApp {
             {
                 self.run(Cmd::Back, &ctx);
             }
-            if icons::button(ui, Icon::Forward, false, cf)
+            if icons::button(ui, Icon::Forward, "Forward", false, cf)
                 .on_hover_text(crate::commands::tooltip(
                     "Forward",
                     Cmd::Forward,
@@ -1043,7 +1059,7 @@ impl ZxrawApp {
             {
                 self.run(Cmd::Forward, &ctx);
             }
-            if icons::button(ui, Icon::Up, false, true)
+            if icons::button(ui, Icon::Up, "Up one level", false, true)
                 .on_hover_text(crate::commands::tooltip(
                     "Up",
                     Cmd::Up,
@@ -1053,7 +1069,7 @@ impl ZxrawApp {
             {
                 self.run(Cmd::Up, &ctx);
             }
-            if icons::button(ui, Icon::Refresh, false, true)
+            if icons::button(ui, Icon::Refresh, "Refresh", false, true)
                 .on_hover_text(crate::commands::tooltip(
                     "Refresh",
                     Cmd::Refresh,
@@ -1068,7 +1084,7 @@ impl ZxrawApp {
             // Right-aligned controls first so the address bar gets the remaining width.
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if icons::button(ui, Icon::Settings, false, true)
+                if icons::button(ui, Icon::Settings, "Settings", false, true)
                     .on_hover_text(crate::commands::tooltip(
                         "Settings",
                         Cmd::Settings,
@@ -1078,7 +1094,7 @@ impl ZxrawApp {
                 {
                     self.run(Cmd::Settings, &ctx);
                 }
-                if icons::button(ui, Icon::CommandPalette, false, true)
+                if icons::button(ui, Icon::CommandPalette, "Command palette", false, true)
                     .on_hover_text(crate::commands::tooltip(
                         "Command palette",
                         Cmd::CommandPalette,
@@ -1125,7 +1141,7 @@ impl ZxrawApp {
                 ui.add_space(4.0);
 
                 let dual = self.tab().right.is_some();
-                if icons::button(ui, Icon::DualPane, dual, true)
+                if icons::button(ui, Icon::DualPane, "Dual pane", dual, true)
                     .on_hover_text(crate::commands::tooltip(
                         "Dual pane",
                         Cmd::ToggleDualPane,
@@ -1135,7 +1151,7 @@ impl ZxrawApp {
                 {
                     self.run(Cmd::ToggleDualPane, &ctx);
                 }
-                if icons::button(ui, Icon::PreviewPanel, self.show_preview, true)
+                if icons::button(ui, Icon::PreviewPanel, "Preview panel", self.show_preview, true)
                     .on_hover_text(crate::commands::tooltip(
                         "Preview panel",
                         Cmd::TogglePreview,
@@ -1145,7 +1161,7 @@ impl ZxrawApp {
                 {
                     self.run(Cmd::TogglePreview, &ctx);
                 }
-                if icons::button(ui, Icon::QuickLook, self.quicklook.open, true)
+                if icons::button(ui, Icon::QuickLook, "Quick Look", self.quicklook.open, true)
                     .on_hover_text(crate::commands::tooltip(
                         "Quick Look",
                         Cmd::QuickLook,
@@ -1262,32 +1278,45 @@ impl ZxrawApp {
             let p = self.pane();
             let n = p.visible.len();
             let total = p.entries.len();
-            let mut s = if n == total {
-                format!("{n} items")
+            let prop = egui::text::TextFormat::simple(
+                egui::FontId::proportional(11.5),
+                palette.text_muted,
+            );
+            let mono = egui::text::TextFormat::simple(
+                egui::FontId::monospace(11.5),
+                palette.text_muted,
+            );
+            let mut job = egui::text::LayoutJob::default();
+            job.append(&n.to_string(), 0.0, mono.clone());
+            if n == total {
+                job.append(" items", 0.0, prop.clone());
             } else {
-                format!("{n} of {total} items")
-            };
+                job.append(" of ", 0.0, prop.clone());
+                job.append(&total.to_string(), 0.0, mono.clone());
+                job.append(" items", 0.0, prop.clone());
+            }
             // Count only selected entries that are still listed: a move or an outside
             // change can leave names in the selection set that are no longer there.
             if !p.selected.is_empty() {
                 let (sel, size) = summary.get(p);
                 if sel > 0 {
                     let measuring = summary.measuring(&self.ops.folder_sizes);
-                    s += &format!(
-                        "  ·  {sel} selected ({})",
-                        selection_size_text(size, measuring)
-                    );
+                    job.append("  ·  ", 0.0, prop.clone());
+                    job.append(&sel.to_string(), 0.0, mono.clone());
+                    job.append(" selected (", 0.0, prop.clone());
+                    job.append(&selection_size_text(size, measuring), 0.0, mono.clone());
+                    job.append(")", 0.0, prop.clone());
                     if !summary.media.is_empty() {
                         let total = summary.durations.total(
                             &summary.media,
                             self.settings.ffmpeg_dir.as_deref(),
                             ui.ctx(),
                         );
-                        s += &crate::media_durations::status_text(&total);
+                        job.append(&crate::media_durations::status_text(&total), 0.0, mono);
                     }
                 }
             }
-            ui.label(RichText::new(s).small().monospace().color(palette.text_muted));
+            ui.label(job);
             let mut end_sticky = false;
             if !p.filter_text.is_empty() {
                 let (ir, _) = ui.allocate_exact_size(egui::vec2(12.0, 14.0), egui::Sense::hover());
@@ -1384,15 +1413,17 @@ impl ZxrawApp {
                 Side::Right => tab.right.as_mut().expect("right pane"),
             };
             if dual {
-                // Single-line truncated header for each pane so long paths never wrap awkwardly.
+                // Single-line header reserving the focus dot slot on both panes so titles align,
+                // with middle-elided secondary path and full-path hover tooltip.
                 let pal = theme::palette(ui.ctx());
                 let title = pane.title();
                 let full_path = pane.path.to_string_lossy().into_owned();
+                let display_path = crate::quicklook::elide_path_middle(&full_path, 52);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
+                    let (dot, _) =
+                        ui.allocate_exact_size(egui::vec2(6.0, 16.0), egui::Sense::hover());
                     if focused {
-                        let (dot, _) =
-                            ui.allocate_exact_size(egui::vec2(6.0, 16.0), egui::Sense::hover());
                         ui.painter().circle_filled(dot.center(), 3.0, pal.accent);
                     }
                     ui.label(
@@ -1402,7 +1433,7 @@ impl ZxrawApp {
                     );
                     ui.add(
                         egui::Label::new(
-                            RichText::new(&full_path)
+                            RichText::new(&display_path)
                                 .small()
                                 .monospace()
                                 .color(pal.text_muted),
@@ -1873,6 +1904,32 @@ fn allowed_while_typing(c: Cmd) -> bool {
     )
 }
 
+/// When `ListTyping::Filter` is active, plain `Space` belongs to typing into the filter box
+/// rather than triggering `Cmd::QuickLook`.
+fn should_skip_quicklook_space(
+    c: Cmd,
+    sc: &egui::KeyboardShortcut,
+    typing_filters: bool,
+) -> bool {
+    c == Cmd::QuickLook
+        && typing_filters
+        && sc.modifiers.is_none()
+        && sc.logical_key == Key::Space
+}
+
+/// Removes one `Event::Text(" ")` from `input.events` after `Cmd::QuickLook` consumes plain
+/// `Space`, so type-to-filter or type-ahead cannot also consume it on the same frame.
+fn strip_one_space_text(i: &mut egui::InputState) {
+    let mut stripped = false;
+    i.events.retain(|e| match e {
+        egui::Event::Text(t) if !stripped && t == " " => {
+            stripped = true;
+            false
+        }
+        _ => true,
+    });
+}
+
 /// Like `InputState::consume_shortcut`, but Shift/Alt must match exactly: egui's logical
 /// matching would let Shift+F6 (move) trigger F6 (copy), or Shift+Delete trigger Delete.
 /// Keys that need Shift on common layouts (`+`) keep logical matching.
@@ -1936,6 +1993,21 @@ mod key_tests {
             assert!(!allowed_while_typing(c), "{c:?} must not fire while typing");
         }
         assert!(allowed_while_typing(Cmd::CommandPalette));
+    }
+
+    #[test]
+    fn quicklook_space_is_skipped_in_filter_typing_and_strips_text_event() {
+        let ql = Cmd::QuickLook.shortcut().unwrap();
+        assert!(should_skip_quicklook_space(Cmd::QuickLook, &ql, true));
+        assert!(!should_skip_quicklook_space(Cmd::QuickLook, &ql, false));
+        let custom = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::Space);
+        assert!(!should_skip_quicklook_space(Cmd::QuickLook, &custom, true));
+
+        let mut i = press(Key::Space, egui::Modifiers::NONE);
+        i.events.push(egui::Event::Text(" ".into()));
+        assert!(consume_exact(&mut i, &ql));
+        strip_one_space_text(&mut i);
+        assert!(i.events.is_empty(), "space text event should be stripped");
     }
 
     #[test]
