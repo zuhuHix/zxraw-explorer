@@ -107,12 +107,12 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" }))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn drives() -> Vec<Drive> {
-    windows_drives()
+    platform_drives()
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn drives() -> Vec<Drive> {
     unix_drives()
 }
@@ -152,37 +152,57 @@ pub fn launch(
     forge_win::launch(exe, args, cwd)
 }
 
-#[cfg(windows)]
-fn windows_drives() -> Vec<Drive> {
+#[cfg(any(windows, target_os = "linux"))]
+fn platform_drives() -> Vec<Drive> {
     use forge_win::DriveKind;
     forge_win::list_drives()
         .into_iter()
         .filter(|d| d.kind != DriveKind::NoRootDir)
-        .map(|d| Drive {
-            remote: (d.kind == DriveKind::Network)
-                .then(|| d.root.to_string_lossy().chars().next())
-                .flatten()
-                .and_then(forge_win::network::mapped_share),
-            kind: match d.kind {
-                DriveKind::Removable => "Removable",
-                DriveKind::Network => "Network",
-                DriveKind::CdRom => "Optical",
-                DriveKind::RamDisk => "RAM disk",
-                _ => "Local Disk",
-            },
-            root: d.root,
-            label: d.label,
-            total: d.total_bytes.unwrap_or(0),
-            free: d.free_bytes.unwrap_or(0),
-            available: d.available,
+        .map(|d| {
+            let remote = if d.kind == DriveKind::Network {
+                #[cfg(windows)]
+                {
+                    d.root
+                        .to_string_lossy()
+                        .chars()
+                        .next()
+                        .and_then(forge_win::network::mapped_share)
+                }
+                #[cfg(not(windows))]
+                {
+                    d.mount_uri.as_deref().map(PathBuf::from)
+                }
+            } else {
+                None
+            };
+            Drive {
+                remote,
+                kind: match d.kind {
+                    DriveKind::Removable => "Removable",
+                    DriveKind::Network => "Network",
+                    DriveKind::CdRom => "Optical",
+                    DriveKind::RamDisk => "RAM disk",
+                    _ => "Local Disk",
+                },
+                root: d.root,
+                label: d.label,
+                total: d.total_bytes.unwrap_or(0),
+                free: d.free_bytes.unwrap_or(0),
+                available: d.available,
+                device: d.device,
+                mount_uri: d.mount_uri,
+                can_unmount: d.can_unmount,
+                can_eject: d.can_eject,
+                mounted: d.mounted,
+            }
         })
         .collect()
 }
 
-/// `/` plus the file systems mounted under the usual removable-media folders. Media mounted
-/// under `/media` or `/run/media` count as removable (so an inserted card can be offered for
-/// import); other mounts under `/mnt` are local disks.
+/// `/` plus the file systems mounted under the usual removable-media folders. Used only on
+/// non-Linux Unix targets; Linux uses `forge_win::list_drives` (`drives_linux.rs`).
 #[cfg(not(windows))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn unix_drives() -> Vec<Drive> {
     let mut drives = vec![unix_drive(Path::new("/"), "", "Local Disk")];
     for mount in mounted_points() {
@@ -201,6 +221,7 @@ fn unix_drives() -> Vec<Drive> {
 }
 
 #[cfg(not(windows))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn unix_drive(root: &Path, label: &str, kind: &'static str) -> Drive {
     let stats = volume_space(root);
     let (total, free) = stats.unwrap_or((0, 0));
@@ -212,11 +233,17 @@ fn unix_drive(root: &Path, label: &str, kind: &'static str) -> Drive {
         free,
         available: stats.is_some(),
         remote: None,
+        device: None,
+        mount_uri: None,
+        can_unmount: false,
+        can_eject: false,
+        mounted: true,
     }
 }
 
 /// Total and free bytes of the file system holding `root`, from `statvfs`.
 #[cfg(unix)]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn volume_space(root: &Path) -> Option<(u64, u64)> {
     rustix::fs::statvfs(root)
         .ok()
@@ -231,6 +258,7 @@ fn volume_space(_root: &Path) -> Option<(u64, u64)> {
 /// The mount points below `/media`, `/run/media` and `/mnt` (the folders themselves and
 /// their per-user parents excluded), read from `/proc/self/mounts`.
 #[cfg(not(windows))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn mounted_points() -> Vec<PathBuf> {
     let text = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
     text.lines()
@@ -242,6 +270,7 @@ fn mounted_points() -> Vec<PathBuf> {
 
 /// `/proc/mounts` writes space, tab, newline and backslash as octal escapes (`\040`).
 #[cfg(not(windows))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn unescape_mount(field: &str) -> PathBuf {
     let bytes = field.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -267,6 +296,7 @@ fn unescape_mount(field: &str) -> PathBuf {
 
 /// Whether `mount` is a folder strictly inside one of the removable-media or `/mnt` trees.
 #[cfg(not(windows))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn is_removable_mount_point(mount: &Path) -> bool {
     ["/media", "/run/media", "/mnt"].iter().any(|tree| {
         mount
@@ -378,15 +408,16 @@ mod tests {
 
     #[test]
     fn root_drive_reports_its_size() {
-        let drives = unix_drives();
-        let root = drives
+        let list = drives();
+        let root = list
             .iter()
             .find(|d| d.root == Path::new("/"))
             .expect("the root file system is always listed");
         assert!(root.available);
         assert!(root.total > 0 && root.free <= root.total);
         assert_eq!(root.kind, "Local Disk");
-        assert_eq!(root.label, "");
+        assert!(root.mounted);
+        assert!(!root.can_unmount);
     }
 
     #[test]

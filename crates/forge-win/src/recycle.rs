@@ -270,6 +270,139 @@ fn is_gone(path: &Path) -> bool {
     matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
+/// One item currently sitting in the freedesktop Trash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashEntry {
+    /// Display name (original basename, or trashed name fallback).
+    pub name: String,
+    /// Actual file or folder stored under `<trash>/files/<trash_name>`.
+    pub trashed_path: PathBuf,
+    /// Metadata file `<trash>/info/<trash_name>.trashinfo`.
+    pub info_path: PathBuf,
+    /// Trash root directory (`~/.local/share/Trash`, `<mount>/.Trash/<uid>`, or `.Trash-<uid>`).
+    pub trash_dir: PathBuf,
+    /// Original absolute path decoded from `.trashinfo`.
+    pub original_path: PathBuf,
+    /// Deletion timestamp (`YYYY-MM-DDThh:mm:ss`) from `.trashinfo`, when present.
+    pub deletion_date: Option<String>,
+    /// True when the trashed payload is a directory.
+    pub is_dir: bool,
+    /// Size in bytes (file length, or cached `directorysizes` value for directories).
+    pub size_bytes: u64,
+}
+
+/// Outcome of restoring one trashed item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    /// The item was moved back to its destination.
+    Restored(PathBuf),
+    /// Another item already exists at the destination; nothing was overwritten.
+    Conflict(PathBuf),
+}
+
+/// Lightweight summary of the user's Trash for sidebar badges.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TrashSummary {
+    pub count: usize,
+    pub total_bytes: u64,
+}
+
+/// Lists items across the user's freedesktop Trash directories (home trash + mounted volume
+/// trashes), sorted newest-deleted first. Returns empty when the recycle sandbox is active or
+/// on non-Linux platforms.
+#[cfg(target_os = "linux")]
+pub fn list_trash_entries() -> crate::Result<Vec<TrashEntry>> {
+    if crate::shell::recycle_sandbox_active() {
+        return Ok(Vec::new());
+    }
+    linux::list_trash_entries()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn list_trash_entries() -> crate::Result<Vec<TrashEntry>> {
+    Ok(Vec::new())
+}
+
+/// Fast item count & approximate byte size of the user's Trash.
+#[cfg(target_os = "linux")]
+pub fn trash_summary() -> TrashSummary {
+    if crate::shell::recycle_sandbox_active() {
+        return TrashSummary::default();
+    }
+    linux::trash_summary()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn trash_summary() -> TrashSummary {
+    TrashSummary::default()
+}
+
+/// Path to the user's home Trash `files/` folder on Linux, when known.
+#[cfg(target_os = "linux")]
+pub fn trash_files_dir() -> Option<PathBuf> {
+    linux::home_trash_files_dir()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn trash_files_dir() -> Option<PathBuf> {
+    None
+}
+
+/// Restores `entry` back to its `original_path`, creating missing parent directories safely
+/// and using `RENAME_NOREPLACE` so an existing file is never overwritten.
+#[cfg(target_os = "linux")]
+pub fn restore_trash_entry(entry: &TrashEntry) -> crate::Result<RestoreOutcome> {
+    linux::restore_trash_entry_to(entry, &entry.original_path)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn restore_trash_entry(_entry: &TrashEntry) -> crate::Result<RestoreOutcome> {
+    Err(crate::WinError::Unsupported)
+}
+
+/// Restores `entry` to an explicit `destination` path using `RENAME_NOREPLACE`.
+#[cfg(target_os = "linux")]
+pub fn restore_trash_entry_to(
+    entry: &TrashEntry,
+    destination: &Path,
+) -> crate::Result<RestoreOutcome> {
+    linux::restore_trash_entry_to(entry, destination)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn restore_trash_entry_to(
+    _entry: &TrashEntry,
+    _destination: &Path,
+) -> crate::Result<RestoreOutcome> {
+    Err(crate::WinError::Unsupported)
+}
+
+/// Permanently deletes a single item from the Trash without following links or crossing mounts.
+#[cfg(target_os = "linux")]
+pub fn delete_trash_entry_permanently(entry: &TrashEntry) -> crate::Result<()> {
+    linux::delete_trash_entry_permanently(entry)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn delete_trash_entry_permanently(_entry: &TrashEntry) -> crate::Result<()> {
+    Err(crate::WinError::Unsupported)
+}
+
+/// Permanently deletes every item across the user's Trash directories.
+/// Callers must show an explicit confirmation dialog before invoking this.
+#[cfg(target_os = "linux")]
+pub fn empty_trash() -> crate::Result<DeleteReport> {
+    if crate::shell::recycle_sandbox_active() {
+        return Ok(DeleteReport::default());
+    }
+    linux::empty_trash()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn empty_trash() -> crate::Result<DeleteReport> {
+    Err(crate::WinError::Unsupported)
+}
+
 #[cfg(windows)]
 fn run_shell(
     paths: &[PathBuf],

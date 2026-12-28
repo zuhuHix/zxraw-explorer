@@ -227,6 +227,8 @@ pub struct Entry {
     /// location on the same share have the same one. `None` for a drive whose share is
     /// unknown.
     pub share: Option<PathBuf>,
+    /// Underlying live drive metadata for mounted GVFS / Linux network shares (supports Unmount).
+    pub drive: Option<crate::sidebar::Drive>,
 }
 
 /// Signs in to one share; blocks until the user answers Windows' dialog.
@@ -240,6 +242,7 @@ fn connect_with_windows(owner: isize, share: &Path) -> Result<Connect, String> {
 }
 
 /// What [`Connector::request`] did.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     Started,
@@ -253,6 +256,7 @@ pub enum Request {
 /// sign-in dialog is open and at most one thread can be blocked in `WNetAddConnection3W`.
 /// Requests are keyed by share, so a mapped drive and a saved location on the same share
 /// don't open two dialogs.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub struct Connector {
     connect: ConnectFn,
     repaint: Option<egui::Context>,
@@ -282,6 +286,7 @@ impl Connector {
     }
 
     /// Starts signing in to `share` unless a sign-in is already running.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub fn request(&mut self, owner: isize, share: PathBuf) -> Request {
         if let Some(busy) = &self.busy {
             return if same_path(busy, &share) {
@@ -335,18 +340,71 @@ pub struct AddDialog {
     focused: bool,
 }
 
+/// State of the Linux "Connect to Server" dialog (`smb://`, `sftp://`, `ssh://`, `ftp://`,
+/// `dav://`, `davs://`, `nfs://`, `mtp://`).
+#[derive(Default)]
+pub struct ConnectServerDialog {
+    pub uri: String,
+    pub error: Option<String>,
+    pub connecting: bool,
+    focused: bool,
+}
+
+/// Interactive credential prompt shown when GVFS reports that a server needs login.
+#[derive(Default)]
+pub struct CredentialsDialog {
+    pub uri: String,
+    pub username: String,
+    pub domain: String,
+    pub password: String,
+    pub remember: bool,
+    pub needs_domain: bool,
+    pub message: Option<String>,
+    pub connecting: bool,
+    focused: bool,
+}
+
+impl CredentialsDialog {
+    fn wipe_password(&mut self) {
+        // SAFETY: wipe password bytes before clearing.
+        unsafe {
+            let bytes = self.password.as_bytes_mut();
+            for b in bytes.iter_mut() {
+                std::ptr::write_volatile(b, 0);
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        }
+        self.password.clear();
+    }
+}
+
+impl Drop for CredentialsDialog {
+    fn drop(&mut self) {
+        self.wipe_password();
+    }
+}
+
 /// Network section state, owned by `SidebarState`.
 pub struct NetworkState {
     watch: PinWatch,
     pub dialog: Option<AddDialog>,
+    pub connect_dialog: Option<ConnectServerDialog>,
+    pub credentials_dialog: Option<CredentialsDialog>,
+    mount_tx: Sender<Result<forge_win::network::MountOutcome, String>>,
+    mount_rx: Receiver<Result<forge_win::network::MountOutcome, String>>,
     connector: Connector,
 }
 
 impl NetworkState {
     pub fn new(repaint: egui::Context) -> Self {
+        let (mount_tx, mount_rx) = unbounded();
         Self {
             watch: PinWatch::default(),
             dialog: None,
+            connect_dialog: None,
+            credentials_dialog: None,
+            mount_tx,
+            mount_rx,
             connector: Connector::new(connect_with_windows, Some(repaint)),
         }
     }
@@ -389,7 +447,7 @@ fn network_drives(app: &ZxrawApp) -> Vec<crate::sidebar::Drive> {
         .collect()
 }
 
-/// Saved locations, then mapped network drives.
+/// Saved locations, then mapped / mounted network drives.
 pub fn entries(app: &ZxrawApp) -> Vec<Entry> {
     let mut out: Vec<Entry> = app
         .settings
@@ -401,21 +459,37 @@ pub fn entries(app: &ZxrawApp) -> Vec<Entry> {
             label: location_label(l),
             saved: Some(i),
             share: netpath::share_root(&l.path),
+            drive: None,
         })
         .collect();
     for d in network_drives(app) {
-        let letter = d.root.display().to_string();
-        let letter = letter.trim_end_matches('\\');
-        let label = if d.label.is_empty() {
-            format!("Network drive ({letter})")
+        // Avoid duplicating a mounted GVFS share that is already listed as a saved location.
+        if out.iter().any(|e| same_path(&e.path, &d.root)) {
+            if let Some(existing) = out.iter_mut().find(|e| same_path(&e.path, &d.root)) {
+                existing.drive = Some(d);
+            }
+            continue;
+        }
+        let label = if cfg!(windows) {
+            let letter = d.root.display().to_string();
+            let letter = letter.trim_end_matches('\\');
+            if d.label.is_empty() {
+                format!("Network drive ({letter})")
+            } else {
+                format!("{} ({letter})", d.label)
+            }
+        } else if d.label.is_empty() {
+            d.root.display().to_string()
         } else {
-            format!("{} ({letter})", d.label)
+            d.label.clone()
         };
+        let share = d.remote.as_deref().and_then(netpath::share_root);
         out.push(Entry {
-            path: d.root,
+            path: d.root.clone(),
             label,
             saved: None,
-            share: d.remote.as_deref().and_then(netpath::share_root),
+            share,
+            drive: Some(d),
         });
     }
     out
@@ -442,10 +516,66 @@ pub fn tick(app: &mut ZxrawApp, ctx: &egui::Context) {
                         app.sidebar.network.watch.recheck(&e.path);
                     }
                 }
+                app.sidebar.refresh_drives_now();
                 app.toast(format!("Connected to {}", share.display()));
             }
             Ok(Connect::Cancelled) => {}
             Err(e) => app.toast_err(format!("Could not connect to {}: {e}", share.display())),
+        }
+    }
+
+    // Drain async Linux "Connect to Server" / credential mount results.
+    while let Ok(res) = app.sidebar.network.mount_rx.try_recv() {
+        if let Some(d) = app.sidebar.network.connect_dialog.as_mut() {
+            d.connecting = false;
+        }
+        if let Some(d) = app.sidebar.network.credentials_dialog.as_mut() {
+            d.connecting = false;
+        }
+        match res {
+            Ok(forge_win::network::MountOutcome::Mounted { uri, local_path }) => {
+                app.sidebar.network.connect_dialog = None;
+                app.sidebar.network.credentials_dialog = None;
+                app.sidebar.refresh_drives_now();
+                let label = forge_win::network::parse_remote_uri(&uri)
+                    .map(|u| u.display_label())
+                    .unwrap_or_else(|_| uri.clone());
+                app.toast(format!("Connected to {label}"));
+                if let Some(path) = local_path {
+                    app.navigate(path);
+                }
+            }
+            Ok(forge_win::network::MountOutcome::NeedsCredentials {
+                uri,
+                needs_domain,
+                message,
+            }) => {
+                let default_user = forge_win::network::parse_remote_uri(&uri)
+                    .ok()
+                    .and_then(|u| u.user)
+                    .unwrap_or_default();
+                app.sidebar.network.connect_dialog = None;
+                app.sidebar.network.credentials_dialog = Some(CredentialsDialog {
+                    uri,
+                    username: default_user,
+                    domain: String::new(),
+                    password: String::new(),
+                    remember: false,
+                    needs_domain,
+                    message: Some(message),
+                    connecting: false,
+                    focused: false,
+                });
+            }
+            Err(err) => {
+                if let Some(d) = app.sidebar.network.credentials_dialog.as_mut() {
+                    d.message = Some(err);
+                } else if let Some(d) = app.sidebar.network.connect_dialog.as_mut() {
+                    d.error = Some(err);
+                } else {
+                    app.toast_err(err);
+                }
+            }
         }
     }
 }
@@ -464,10 +594,53 @@ pub fn status_of(app: &ZxrawApp, path: &Path) -> NetStatus {
 /// A change requested from a row this frame. Applied after the list is drawn.
 enum Edit {
     Open(usize),
+    OpenNewTab(usize),
     Connect(usize),
+    Unmount(usize),
     Recheck(usize),
     Rename(usize),
     Remove(usize),
+}
+
+/// Opens the Linux "Connect to Server" modal (`smb://`, `sftp://`, `ssh://`, `ftp://`, …).
+pub fn open_connect_server_dialog(app: &mut ZxrawApp) {
+    app.sidebar.network.connect_dialog = Some(ConnectServerDialog::default());
+}
+
+fn start_mount_uri(app: &mut ZxrawApp, uri: String, ctx: &egui::Context) {
+    let tx = app.sidebar.network.mount_tx.clone();
+    let repaint = ctx.clone();
+    let _ = std::thread::Builder::new()
+        .name("gvfs-mount".into())
+        .spawn(move || {
+            let result = forge_win::network::mount_uri(&uri).map_err(|e| match e {
+                forge_win::WinError::Api { message, .. } => message,
+                other => other.to_string(),
+            });
+            let _ = tx.send(result);
+            repaint.request_repaint();
+        });
+}
+
+fn start_mount_with_credentials(
+    app: &mut ZxrawApp,
+    uri: String,
+    creds: forge_win::network::MountCredentials,
+    ctx: &egui::Context,
+) {
+    let tx = app.sidebar.network.mount_tx.clone();
+    let repaint = ctx.clone();
+    let _ = std::thread::Builder::new()
+        .name("gvfs-mount-auth".into())
+        .spawn(move || {
+            let result =
+                forge_win::network::mount_uri_with_credentials(&uri, &creds).map_err(|e| match e {
+                    forge_win::WinError::Api { message, .. } => message,
+                    other => other.to_string(),
+                });
+            let _ = tx.send(result);
+            repaint.request_repaint();
+        });
 }
 
 /// The section: a header that re-checks on click, then one row per entry.
@@ -488,19 +661,47 @@ pub fn section(app: &mut ZxrawApp, ui: &mut Ui) {
     }
     let list = entries(app);
     if list.is_empty() {
+        #[cfg(not(target_os = "linux"))]
         ui.label(
             RichText::new("Add a NAS or shared folder with +")
                 .weak()
                 .small(),
         );
-        return;
     }
     let current = app.pane().path.clone();
+    let ctx = ui.ctx().clone();
     let mut edit = None;
     for (i, entry) in list.iter().enumerate() {
         let status = status_of(app, &entry.path);
         let connecting = is_connecting(app, entry);
-        let r = row(ui, entry, &status, connecting, same_path(&current, &entry.path));
+        let can_unmount = entry.drive.as_ref().is_some_and(|d| d.can_unmount);
+        let (r, eject_clicked) = if can_unmount {
+            ui.horizontal(|ui| {
+                let main_w = (ui.available_width() - 28.0).max(40.0);
+                let r = row_width(
+                    ui,
+                    entry,
+                    &status,
+                    connecting,
+                    same_path(&current, &entry.path),
+                    main_w,
+                );
+                let eject = ui
+                    .add(theme::ghost_button("⏏"))
+                    .on_hover_text(format!("Unmount {}", entry.label))
+                    .clicked();
+                (r, eject)
+            })
+            .inner
+        } else {
+            (
+                row(ui, entry, &status, connecting, same_path(&current, &entry.path)),
+                false,
+            )
+        };
+        if eject_clicked {
+            edit = Some(Edit::Unmount(i));
+        }
         // A location the last check found online takes drops like the other sidebar folders.
         if matches!(status, NetStatus::Online) {
             super::folder_drop(app, ui, &r, &entry.path);
@@ -508,9 +709,16 @@ pub fn section(app: &mut ZxrawApp, ui: &mut Ui) {
         if r.clicked() {
             edit = Some(Edit::Open(i));
         }
+        if r.middle_clicked() {
+            edit = Some(Edit::OpenNewTab(i));
+        }
         r.context_menu(|ui| {
             if ui.button("Open").clicked() {
                 edit = Some(Edit::Open(i));
+                ui.close();
+            }
+            if ui.button("Open in new tab").clicked() {
+                edit = Some(Edit::OpenNewTab(i));
                 ui.close();
             }
             if status.can_connect()
@@ -518,6 +726,10 @@ pub fn section(app: &mut ZxrawApp, ui: &mut Ui) {
                 && ui.button("Connect…").on_hover_text(connect_hint()).clicked()
             {
                 edit = Some(Edit::Connect(i));
+                ui.close();
+            }
+            if can_unmount && ui.button("Unmount").clicked() {
+                edit = Some(Edit::Unmount(i));
                 ui.close();
             }
             if ui.button("Check again").clicked() {
@@ -537,18 +749,50 @@ pub fn section(app: &mut ZxrawApp, ui: &mut Ui) {
             }
         });
     }
+
+    #[cfg(target_os = "linux")]
+    {
+        let btn = egui::Button::new(
+            RichText::new("🔌  Connect to Server…").color(theme::muted(ui)),
+        )
+        .frame_when_inactive(false)
+        .min_size(egui::vec2(ui.available_width(), 0.0));
+        if ui
+            .add(btn)
+            .on_hover_text("Mount an SMB, SFTP/SSH, FTP, WebDAV, NFS, or MTP server")
+            .clicked()
+        {
+            open_connect_server_dialog(app);
+        }
+    }
+
     let Some(edit) = edit else {
         return;
     };
     let index = match edit {
-        Edit::Open(i) | Edit::Connect(i) | Edit::Recheck(i) | Edit::Rename(i) | Edit::Remove(i) => i,
+        Edit::Open(i)
+        | Edit::OpenNewTab(i)
+        | Edit::Connect(i)
+        | Edit::Unmount(i)
+        | Edit::Recheck(i)
+        | Edit::Rename(i)
+        | Edit::Remove(i) => i,
     };
     let Some(entry) = list.get(index).cloned() else {
         return;
     };
     match edit {
         Edit::Open(_) => activate(app, &entry),
+        Edit::OpenNewTab(_) => {
+            app.run(crate::commands::Cmd::NewTab, &ctx);
+            activate(app, &entry);
+        }
         Edit::Connect(_) => start_connect(app, &entry),
+        Edit::Unmount(_) => {
+            if let Some(drive) = entry.drive {
+                crate::sidebar::start_unmount(app, drive, false, &ctx);
+            }
+        }
         Edit::Recheck(_) => app.sidebar.network.watch.recheck(&entry.path),
         Edit::Rename(_) => start_rename(app, &entry),
         Edit::Remove(_) => {
@@ -568,6 +812,17 @@ fn is_connecting(app: &ZxrawApp, entry: &Entry) -> bool {
 
 /// One row: a status dot, then the label.
 fn row(ui: &mut Ui, entry: &Entry, status: &NetStatus, connecting: bool, current: bool) -> egui::Response {
+    row_width(ui, entry, status, connecting, current, ui.available_width())
+}
+
+fn row_width(
+    ui: &mut Ui,
+    entry: &Entry,
+    status: &NetStatus,
+    connecting: bool,
+    current: bool,
+    width: f32,
+) -> egui::Response {
     let icon = if entry.saved.is_some() { "🖧" } else { "🖴" };
     let text = RichText::new(format!("   {icon}  {}", entry.label));
     let text = match status {
@@ -584,7 +839,7 @@ fn row(ui: &mut Ui, entry: &Entry, status: &NetStatus, connecting: bool, current
             .selected(false)
             .frame_when_inactive(false)
     };
-    let r = ui.add(button.min_size(egui::vec2(ui.available_width(), 0.0)));
+    let r = ui.add(button.min_size(egui::vec2(width, 0.0)));
     if current {
         theme::paint_indicator(ui, r.rect, true);
     }
@@ -645,20 +900,30 @@ pub fn activate(app: &mut ZxrawApp, entry: &Entry) {
     }
 }
 
-/// Starts "Connect…" for the entry's share on the connect worker. Windows shows its own
-/// sign-in dialog, owned by the app window. Only one sign-in runs at a time.
+/// Starts "Connect…" for the entry's share on the connect worker. On Windows this shows the
+/// OS sign-in dialog; on Linux it mounts via GVfs and opens ZXraw's credential prompt if the
+/// server asks for a login.
 pub fn start_connect(app: &mut ZxrawApp, entry: &Entry) {
     let Some(share) = entry.share.clone() else {
         app.toast_err(format!("{} is not connected to a known network share", entry.label));
         return;
     };
-    let owner = forge_win::dragout::active_window().unwrap_or(0);
-    match app.sidebar.network.connector.request(owner, share) {
-        Request::Started | Request::AlreadyRunning => {}
-        Request::Busy(other) => app.toast(format!(
-            "Finish signing in to {} first",
-            other.display()
-        )),
+    #[cfg(target_os = "linux")]
+    {
+        let ctx = app.ops.ctx.clone();
+        start_mount_uri(app, share.to_string_lossy().into_owned(), &ctx);
+        return;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let owner = forge_win::dragout::active_window().unwrap_or(0);
+        match app.sidebar.network.connector.request(owner, share) {
+            Request::Started | Request::AlreadyRunning => {}
+            Request::Busy(other) => app.toast(format!(
+                "Finish signing in to {} first",
+                other.display()
+            )),
+        }
     }
 }
 
@@ -776,9 +1041,11 @@ pub fn accept_dialog(app: &mut ZxrawApp) -> Result<(), String> {
     }
 }
 
-/// Draws the "Add network location" dialog when it is open. Nothing here contacts the
-/// server: the path is checked lexically and its status shows once saved.
+/// Draws the "Add network location", Linux "Connect to Server", and interactive credentials
+/// dialogs when open.
 pub fn dialog(app: &mut ZxrawApp, ctx: &egui::Context) {
+    connect_server_dialog(app, ctx);
+    credentials_dialog(app, ctx);
     let Some(dialog) = app.sidebar.network.dialog.as_mut() else {
         return;
     };
@@ -818,8 +1085,8 @@ pub fn dialog(app: &mut ZxrawApp, ctx: &egui::Context) {
             "If the share needs a password, Windows asks for it when you connect. \
              ZXraw Explorer never sees or stores it."
         } else {
-            "If the share needs a password, connect to it once from the file manager. \
-             ZXraw Explorer cannot ask for it and never stores it."
+            "Mounts via GVfs. Use Connect to Server for SFTP, FTP, WebDAV, NFS, or shares \
+             requiring login."
         };
         ui.label(RichText::new(note).weak().small());
         if let Some(e) = &dialog.error {
@@ -839,6 +1106,173 @@ pub fn dialog(app: &mut ZxrawApp, ctx: &egui::Context) {
         app.sidebar.network.dialog = None;
     } else if accept {
         let _ = accept_dialog(app);
+    }
+}
+
+fn connect_server_dialog(app: &mut ZxrawApp, ctx: &egui::Context) {
+    let Some(dialog) = app.sidebar.network.connect_dialog.as_mut() else {
+        return;
+    };
+    let enter = ctx.input(|i| i.key_pressed(Key::Enter));
+    let esc = ctx.input(|i| i.key_pressed(Key::Escape));
+    let mut connect_uri: Option<String> = None;
+    let mut cancel = false;
+
+    let resp = egui::Modal::new(egui::Id::new("network-connect-server")).show(ctx, |ui| {
+        ui.set_width(460.0);
+        ui.heading("Connect to Server");
+        ui.add_space(6.0);
+        ui.label("Server address");
+        let r = ui.add_enabled(
+            !dialog.connecting,
+            egui::TextEdit::singleline(&mut dialog.uri)
+                .hint_text("smb://nas/photos  or  sftp://user@host/path")
+                .desired_width(f32::INFINITY),
+        );
+        if !dialog.focused {
+            r.request_focus();
+            dialog.focused = true;
+        }
+        if r.changed() {
+            dialog.error = None;
+        }
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Supported: smb://, sftp://, ssh://, ftp://, dav://, davs://, nfs://, mtp://")
+                .weak()
+                .small(),
+        );
+        if dialog.connecting {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Connecting via GVfs…");
+            });
+        }
+        if let Some(e) = &dialog.error {
+            ui.add_space(4.0);
+            ui.label(RichText::new(e).color(ui.visuals().error_fg_color));
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let can_go = !dialog.connecting && !dialog.uri.trim().is_empty();
+            if ui
+                .add_enabled(can_go, egui::Button::new("Connect"))
+                .clicked()
+                || (enter && can_go)
+            {
+                match forge_win::network::parse_remote_uri(&dialog.uri) {
+                    Ok(parsed) => {
+                        dialog.connecting = true;
+                        dialog.error = None;
+                        connect_uri = Some(parsed.to_gio_uri());
+                    }
+                    Err(e) => dialog.error = Some(e),
+                }
+            }
+            if ui.button("Cancel").clicked() || esc {
+                cancel = true;
+            }
+        });
+    });
+
+    if let Some(uri) = connect_uri {
+        start_mount_uri(app, uri, ctx);
+    } else if cancel || resp.should_close() {
+        app.sidebar.network.connect_dialog = None;
+    }
+}
+
+fn credentials_dialog(app: &mut ZxrawApp, ctx: &egui::Context) {
+    let Some(dialog) = app.sidebar.network.credentials_dialog.as_mut() else {
+        return;
+    };
+    let enter = ctx.input(|i| i.key_pressed(Key::Enter));
+    let esc = ctx.input(|i| i.key_pressed(Key::Escape));
+    let mut submit = false;
+    let mut cancel = false;
+
+    let resp = egui::Modal::new(egui::Id::new("network-credentials")).show(ctx, |ui| {
+        ui.set_width(420.0);
+        ui.heading("Sign in to server");
+        ui.label(RichText::new(&dialog.uri).small().color(theme::muted(ui)));
+        ui.add_space(6.0);
+
+        ui.label("Username");
+        let user_r = ui.add_enabled(
+            !dialog.connecting,
+            egui::TextEdit::singleline(&mut dialog.username).desired_width(f32::INFINITY),
+        );
+        if dialog.needs_domain {
+            ui.add_space(4.0);
+            ui.label("Domain (optional)");
+            ui.add_enabled(
+                !dialog.connecting,
+                egui::TextEdit::singleline(&mut dialog.domain)
+                    .hint_text("WORKGROUP")
+                    .desired_width(f32::INFINITY),
+            );
+        }
+        ui.add_space(4.0);
+        ui.label("Password");
+        let pass_r = ui.add_enabled(
+            !dialog.connecting,
+            egui::TextEdit::singleline(&mut dialog.password)
+                .password(true)
+                .desired_width(f32::INFINITY),
+        );
+        if !dialog.focused {
+            if dialog.username.is_empty() {
+                user_r.request_focus();
+            } else {
+                pass_r.request_focus();
+            }
+            dialog.focused = true;
+        }
+        ui.add_space(4.0);
+        ui.checkbox(&mut dialog.remember, "Remember password in desktop keyring");
+        if dialog.connecting {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Signing in…");
+            });
+        }
+        if let Some(msg) = &dialog.message {
+            ui.add_space(4.0);
+            ui.label(RichText::new(msg).small().color(ui.visuals().error_fg_color));
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let can_go = !dialog.connecting && !dialog.username.trim().is_empty();
+            if ui
+                .add_enabled(can_go, egui::Button::new("Connect"))
+                .clicked()
+                || (enter && can_go)
+            {
+                submit = true;
+            }
+            if ui.button("Cancel").clicked() || esc {
+                cancel = true;
+            }
+        });
+    });
+
+    if submit {
+        if let Some(d) = app.sidebar.network.credentials_dialog.as_mut() {
+            d.connecting = true;
+            d.message = None;
+            let uri = d.uri.clone();
+            let creds = forge_win::network::MountCredentials {
+                username: d.username.trim().to_string(),
+                domain: (!d.domain.trim().is_empty()).then(|| d.domain.trim().to_string()),
+                password: std::mem::take(&mut d.password),
+                remember: d.remember,
+            };
+            start_mount_with_credentials(app, uri, creds, ctx);
+        }
+    } else if cancel || resp.should_close() {
+        app.sidebar.network.credentials_dialog = None;
     }
 }
 

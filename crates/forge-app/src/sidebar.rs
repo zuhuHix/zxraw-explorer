@@ -3,6 +3,8 @@
 
 pub mod network;
 mod pins;
+#[path = "trash_ui.rs"]
+pub mod trash_ui;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -36,8 +38,31 @@ pub struct Drive {
     pub free: u64,
     pub available: bool,
     /// The share a mapped network drive points at, from Windows' table of connections
-    /// (looked up on the drives thread).
+    /// (looked up on the drives thread), or the GVFS URI on Linux.
     pub remote: Option<PathBuf>,
+    /// Underlying block device or source (`/dev/sdb1`, `//nas/share`), when known.
+    pub device: Option<String>,
+    /// GVFS mount URI (`smb://...`, `sftp://...`, `mtp://...`), when mounted via GVFS.
+    pub mount_uri: Option<String>,
+    /// True when the mount can be unmounted from the sidebar.
+    pub can_unmount: bool,
+    /// True when the drive supports safe eject / power-off.
+    pub can_eject: bool,
+    /// False for present-but-unmounted removable volumes (click to mount on Linux).
+    pub mounted: bool,
+}
+
+/// Result of an async drive mount or unmount/eject action.
+pub(crate) enum DriveOpResult {
+    Unmounted {
+        label: String,
+        ejected: bool,
+        result: Result<forge_win::drives::UnmountOutcome, String>,
+    },
+    Mounted {
+        label: String,
+        result: Result<PathBuf, String>,
+    },
 }
 
 pub struct SidebarState {
@@ -48,6 +73,17 @@ pub struct SidebarState {
     pub pins: PinWatch,
     /// Saved network locations: status checks, the add dialog, "Connect…".
     pub network: network::NetworkState,
+    /// Linux Trash browser & live sidebar badge summary.
+    pub trash: trash_ui::TrashState,
+    /// Linux XDG "Open with…" picker modal.
+    pub open_with: Option<crate::shell_actions::OpenWithDialog>,
+    /// Wake the background drives poller immediately after a mount or unmount.
+    drives_wake: Sender<()>,
+    /// Results of async mount / unmount / eject actions.
+    drive_ops_tx: Sender<DriveOpResult>,
+    drive_ops_rx: Receiver<DriveOpResult>,
+    /// Roots currently being mounted or unmounted (to prevent double clicks).
+    busy_drives: HashSet<PathBuf>,
 }
 
 /// Watches removable drives for inserted cards and decides which ones get an import prompt.
@@ -135,7 +171,7 @@ impl CardWatch {
     pub fn tick(&mut self, drives: &[Drive], ctx: &egui::Context) {
         let cards: Vec<Drive> = drives
             .iter()
-            .filter(|d| d.kind == "Removable" && d.available)
+            .filter(|d| d.kind == "Removable" && d.available && d.mounted)
             .cloned()
             .collect();
         for card in self.observe(&cards) {
@@ -175,9 +211,15 @@ fn drives_changed(old: &[Drive], new: &[Drive]) -> bool {
     old.len() != new.len()
         || old.iter().zip(new).any(|(a, b)| {
             a.root != b.root
+                || a.label != b.label
+                || a.kind != b.kind
                 || a.available != b.available
                 || a.free != b.free
                 || a.total != b.total
+                || a.mounted != b.mounted
+                || a.can_unmount != b.can_unmount
+                || a.can_eject != b.can_eject
+                || a.mount_uri != b.mount_uri
         })
 }
 
@@ -186,6 +228,10 @@ impl SidebarState {
         let drives: Arc<Mutex<Vec<Drive>>> = Arc::new(Mutex::new(Vec::new()));
         let d = drives.clone();
         let repaint = ctx.clone();
+        let trash = trash_ui::TrashState::new(ctx.clone());
+        let trash_summary = Arc::clone(&trash.summary);
+        let (drives_wake, wake_rx) = mpsc::channel::<()>();
+        let (drive_ops_tx, drive_ops_rx) = mpsc::channel();
         // Drive enumeration can stall on disconnected network drives; it lives on its own
         // thread and refreshes periodically to pick up inserted cards / USB drives.
         let _ = std::thread::Builder::new()
@@ -202,10 +248,26 @@ impl SidebarState {
                         *g = list;
                         changed
                     };
-                    if changed {
+                    #[cfg(target_os = "linux")]
+                    let trash_changed = {
+                        let fresh = forge_win::recycle::trash_summary();
+                        let mut guard = trash_summary.lock();
+                        let diff = *guard != fresh;
+                        *guard = fresh;
+                        diff
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let trash_changed = {
+                        let _ = &trash_summary;
+                        false
+                    };
+                    if changed || trash_changed {
                         ctx.request_repaint();
                     }
-                    std::thread::sleep(Duration::from_secs(if any_hung { 60 } else { 3 }));
+                    let wait = Duration::from_secs(if any_hung { 60 } else { 3 });
+                    let _ = wake_rx.recv_timeout(wait);
+                    // Drain any extra wakeups coalesced during the sleep.
+                    while wake_rx.try_recv().is_ok() {}
                 }
             });
         Self {
@@ -214,6 +276,131 @@ impl SidebarState {
             cards: CardWatch::default(),
             pins: PinWatch::default(),
             network: network::NetworkState::new(repaint),
+            trash,
+            open_with: None,
+            drives_wake,
+            drive_ops_tx,
+            drive_ops_rx,
+            busy_drives: HashSet::new(),
+        }
+    }
+
+    /// Nudges the background drives & Trash poller to refresh immediately.
+    pub fn refresh_drives_now(&self) {
+        let _ = self.drives_wake.send(());
+    }
+}
+
+/// Starts unmounting (or safely ejecting) `drive` on a background thread. If any open pane
+/// is currently viewing a path inside `drive.root`, navigates it to the user's home folder
+/// first so ZXraw does not hold the mount open.
+pub(crate) fn start_unmount(app: &mut ZxrawApp, drive: Drive, eject: bool, ctx: &egui::Context) {
+    if !app.sidebar.busy_drives.insert(drive.root.clone()) {
+        return;
+    }
+    let home = crate::platform::home_dir();
+    for tab in &mut app.tabs {
+        if tab.left.path.starts_with(&drive.root) {
+            tab.left.navigate(home.clone());
+        }
+        if let Some(right) = &mut tab.right
+            && right.path.starts_with(&drive.root)
+        {
+            right.navigate(home.clone());
+        }
+    }
+    let label = if drive.label.is_empty() {
+        drive.root.display().to_string()
+    } else {
+        drive.label.clone()
+    };
+    let tx = app.sidebar.drive_ops_tx.clone();
+    let repaint = ctx.clone();
+    let _ = std::thread::Builder::new()
+        .name("drive-unmount".into())
+        .spawn(move || {
+            let result = forge_win::drives::unmount_drive(
+                &drive.root,
+                drive.mount_uri.as_deref(),
+                drive.device.as_deref(),
+                eject,
+            )
+            .map_err(|e| match e {
+                forge_win::WinError::Api { message, .. } => message,
+                other => other.to_string(),
+            });
+            let _ = tx.send(DriveOpResult::Unmounted {
+                label,
+                ejected: eject,
+                result,
+            });
+            repaint.request_repaint();
+        });
+}
+
+/// Starts mounting a present-but-unmounted removable volume on a background thread.
+fn start_mount(app: &mut ZxrawApp, drive: Drive, ctx: &egui::Context) {
+    if !app.sidebar.busy_drives.insert(drive.root.clone()) {
+        return;
+    }
+    let label = if drive.label.is_empty() {
+        drive.root.display().to_string()
+    } else {
+        drive.label.clone()
+    };
+    let tx = app.sidebar.drive_ops_tx.clone();
+    let repaint = ctx.clone();
+    let _ = std::thread::Builder::new()
+        .name("drive-mount".into())
+        .spawn(move || {
+            let result = forge_win::drives::mount_drive(
+                drive.device.as_deref(),
+                drive.mount_uri.as_deref(),
+            )
+            .map_err(|e| match e {
+                forge_win::WinError::Api { message, .. } => message,
+                other => other.to_string(),
+            });
+            let _ = tx.send(DriveOpResult::Mounted { label, result });
+            repaint.request_repaint();
+        });
+}
+
+fn poll_drive_ops(app: &mut ZxrawApp) {
+    let mut results = Vec::new();
+    while let Ok(res) = app.sidebar.drive_ops_rx.try_recv() {
+        results.push(res);
+    }
+    if results.is_empty() {
+        return;
+    }
+    app.sidebar.busy_drives.clear();
+    for res in results {
+        match res {
+            DriveOpResult::Unmounted {
+                label,
+                ejected,
+                result,
+            } => match result {
+                Ok(forge_win::drives::UnmountOutcome::Ejected) => {
+                    app.toast(format!("Safely ejected {label}"));
+                    app.sidebar.refresh_drives_now();
+                }
+                Ok(forge_win::drives::UnmountOutcome::Unmounted) => {
+                    let verb = if ejected { "Unmounted" } else { "Unmounted" };
+                    app.toast(format!("{verb} {label}"));
+                    app.sidebar.refresh_drives_now();
+                }
+                Err(e) => app.toast_err(format!("Could not unmount {label}: {e}")),
+            },
+            DriveOpResult::Mounted { label, result } => match result {
+                Ok(path) => {
+                    app.toast(format!("Mounted {label}"));
+                    app.sidebar.refresh_drives_now();
+                    app.navigate(path);
+                }
+                Err(e) => app.toast_err(format!("Could not mount {label}: {e}")),
+            },
         }
     }
 }
@@ -290,6 +477,7 @@ pub fn show(app: &mut ZxrawApp, ui: &mut Ui) {
         .pins
         .tick(&app.settings.pins, &network_roots, ui.ctx());
     network::tick(app, ui.ctx());
+    poll_drive_ops(app);
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -319,6 +507,8 @@ fn quick_access_section(app: &mut ZxrawApp, ui: &mut Ui) {
         for (name, path) in app.sidebar.known.clone() {
             nav_item(app, ui, "★", &name, &path, None);
         }
+        #[cfg(target_os = "linux")]
+        trash_ui::sidebar_row(app, ui);
         pins_list(app, ui);
     });
     let released = ui.ctx().input(|i| i.pointer.any_released());
@@ -595,16 +785,22 @@ fn collections_section(app: &mut ZxrawApp, ui: &mut Ui) {
 fn drives_section(app: &mut ZxrawApp, ui: &mut Ui) {
     section(ui, "Drives");
     let drives = app.sidebar.drives.lock().clone();
-    // Mapped network drives are listed in the Network section, with their status.
+    let ctx = ui.ctx().clone();
+    let mut action_unmount: Option<(Drive, bool)> = None;
+    let mut action_mount: Option<Drive> = None;
+    let mut action_new_tab: Option<PathBuf> = None;
+
+    // Network drives are listed in the Network section, with their status and unmount action.
     for d in drives.into_iter().filter(|d| d.kind != "Network") {
+        let root_display = d.root.display().to_string();
         let label = if d.label.is_empty() {
-            format!("{} ({})", d.kind, d.root.display())
+            format!("{} ({root_display})", d.kind)
+        } else if cfg!(windows) {
+            format!("{} ({})", d.label, root_display.trim_end_matches('\\'))
+        } else if d.root == Path::new("/") || !d.mounted || d.mount_uri.is_some() {
+            d.label.clone()
         } else {
-            format!(
-                "{} ({})",
-                d.label,
-                d.root.display().to_string().trim_end_matches('\\')
-            )
+            d.label.clone()
         };
         let icon = match d.kind {
             "Removable" => "💾",
@@ -612,13 +808,119 @@ fn drives_section(app: &mut ZxrawApp, ui: &mut Ui) {
             "Optical" => "💿",
             _ => "🖴",
         };
+        let is_busy = app.sidebar.busy_drives.contains(&d.root);
+
+        if !d.mounted {
+            let text = RichText::new(format!("{icon}  {label}")).color(theme::muted(ui));
+            let r = ui
+                .add_enabled(
+                    !is_busy,
+                    egui::Button::new(text)
+                        .frame_when_inactive(false)
+                        .min_size(egui::vec2(ui.available_width(), 0.0)),
+                )
+                .on_hover_text(format!("Click to mount {label}"));
+            if r.clicked() {
+                action_mount = Some(d.clone());
+            }
+            r.context_menu(|ui| {
+                if ui.button("Mount").clicked() {
+                    action_mount = Some(d.clone());
+                    ui.close();
+                }
+                if d.can_eject && ui.button("Safely remove / Eject").clicked() {
+                    action_unmount = Some((d.clone(), true));
+                    ui.close();
+                }
+            });
+            continue;
+        }
+
         if !d.available {
             ui.label(
                 RichText::new(format!("{icon}  {label}  (unavailable)")).color(theme::muted(ui)),
             );
             continue;
         }
-        nav_item(app, ui, icon, &label, &d.root, None);
+
+        let show_eject = d.can_eject || d.can_unmount;
+        let row_resp = if show_eject {
+            ui.horizontal(|ui| {
+                let eject_w = 24.0;
+                let main_w = (ui.available_width() - eject_w - 4.0).max(40.0);
+                let current = app.pane().path == d.root;
+                let text = format!("{icon}  {label}");
+                let button = if current {
+                    egui::Button::new(text)
+                        .selected(true)
+                        .fill(theme::palette(ui.ctx()).nav_selected)
+                        .stroke(egui::Stroke::NONE)
+                } else {
+                    egui::Button::new(text)
+                        .selected(false)
+                        .frame_when_inactive(false)
+                };
+                let r = ui.add(button.min_size(egui::vec2(main_w, 0.0)));
+                if current {
+                    theme::paint_indicator(ui, r.rect, true);
+                }
+                let r = r.on_hover_text(&root_display);
+                if r.clicked() {
+                    app.navigate(d.root.clone());
+                }
+                if r.middle_clicked() {
+                    action_new_tab = Some(d.root.clone());
+                }
+                folder_drop(app, ui, &r, &d.root);
+
+                let tip = if d.can_eject {
+                    format!("Safely eject {label}")
+                } else {
+                    format!("Unmount {label}")
+                };
+                let eject_btn = ui
+                    .add_enabled(!is_busy, theme::ghost_button("⏏"))
+                    .on_hover_text(tip);
+                if eject_btn.clicked() {
+                    action_unmount = Some((d.clone(), d.can_eject));
+                }
+                r
+            })
+            .inner
+        } else {
+            nav_item(app, ui, icon, &label, &d.root, None)
+        };
+
+        row_resp.context_menu(|ui| {
+            if ui.button("Open").clicked() {
+                app.navigate(d.root.clone());
+                ui.close();
+            }
+            if ui.button("Open in new tab").clicked() {
+                action_new_tab = Some(d.root.clone());
+                ui.close();
+            }
+            if d.can_eject || d.can_unmount {
+                ui.separator();
+            }
+            if d.can_eject
+                && ui
+                    .add_enabled(!is_busy, egui::Button::new("Safely remove / Eject"))
+                    .clicked()
+            {
+                action_unmount = Some((d.clone(), true));
+                ui.close();
+            }
+            if d.can_unmount
+                && ui
+                    .add_enabled(!is_busy, egui::Button::new("Unmount"))
+                    .clicked()
+            {
+                action_unmount = Some((d.clone(), false));
+                ui.close();
+            }
+        });
+
         if let Some(text) = free_space_label(d.free, d.total) {
             let used = 1.0 - d.free as f32 / d.total as f32;
             // A slim track with an accent gradient (red when nearly full).
@@ -646,6 +948,17 @@ fn drives_section(app: &mut ZxrawApp, ui: &mut Ui) {
             ui.add_space(-ui.spacing().item_spacing.y * 0.5);
             ui.label(RichText::new(text).small().weak());
         }
+    }
+
+    if let Some(path) = action_new_tab {
+        app.run(crate::commands::Cmd::NewTab, &ctx);
+        app.navigate(path);
+    }
+    if let Some((drive, eject)) = action_unmount {
+        start_unmount(app, drive, eject, &ctx);
+    }
+    if let Some(drive) = action_mount {
+        start_mount(app, drive, &ctx);
     }
 }
 
@@ -934,6 +1247,11 @@ mod card_tests {
             free: 0,
             available: true,
             remote: None,
+            device: None,
+            mount_uri: None,
+            can_unmount: false,
+            can_eject: false,
+            mounted: true,
         }
     }
 
@@ -1082,6 +1400,11 @@ mod free_space_tests {
             free: GIB,
             available: true,
             remote: None,
+            device: None,
+            mount_uri: None,
+            can_unmount: false,
+            can_eject: false,
+            mounted: true,
         };
         assert!(!drives_changed(&[drive(16 * GIB)], &[drive(16 * GIB)]));
         assert!(drives_changed(&[drive(16 * GIB)], &[drive(32 * GIB)]));

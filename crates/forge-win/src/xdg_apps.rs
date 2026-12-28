@@ -438,7 +438,430 @@ fn restore_type(dirs: &XdgDirs, keys: &mut KeyFile, records: &Records, mime: &st
     changed
 }
 
-/// What the applications menu has for ZXraw Explorer.
+/// An installed desktop application discovered from XDG `.desktop` files, for "Open with…".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopApp {
+    pub desktop_id: String,
+    pub desktop_path: PathBuf,
+    pub name: String,
+    pub comment: Option<String>,
+    pub exec: String,
+    pub terminal: bool,
+    pub is_default: bool,
+    pub handles_mime: bool,
+}
+
+/// Fast extension-to-MIME fallback table used when `gio info` is unavailable or times out.
+pub fn guess_mime_from_extension(path: &Path) -> &'static str {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return "application/octet-stream";
+    };
+    match ext.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        "svg" => "image/svg+xml",
+        "heic" | "heif" => "image/heif",
+        "avif" => "image/avif",
+        "dng" => "image/x-adobe-dng",
+        "cr2" => "image/x-canon-cr2",
+        "cr3" => "image/x-canon-cr3",
+        "nef" => "image/x-nikon-nef",
+        "arw" => "image/x-sony-arw",
+        "raf" => "image/x-fuji-raf",
+        "orf" => "image/x-olympus-orf",
+        "rw2" => "image/x-panasonic-rw2",
+        "mp4" | "m4v" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "wav" => "audio/wav",
+        "ogg" | "opus" => "audio/ogg",
+        "m4a" | "aac" => "audio/aac",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "7z" => "application/x-7z-compressed",
+        "tar" => "application/x-tar",
+        "gz" | "tgz" => "application/gzip",
+        "xz" => "application/x-xz",
+        "zst" => "application/zstd",
+        "rar" => "application/vnd.rar",
+        "txt" | "log" | "cfg" | "conf" | "ini" => "text/plain",
+        "md" | "markdown" => "text/markdown",
+        "json" => "application/json",
+        "toml" => "application/toml",
+        "yaml" | "yml" => "application/yaml",
+        "xml" => "application/xml",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
+        "ts" => "text/typescript",
+        "rs" => "text/rust",
+        "py" => "text/x-python",
+        "sh" | "bash" => "application/x-shellscript",
+        "c" | "h" => "text/x-csrc",
+        "cpp" | "cc" | "hpp" => "text/x-c++src",
+        "csv" => "text/csv",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Determines the MIME type of `path` using `gio info` on Linux (with a short timeout) and
+/// falling back to [`guess_mime_from_extension`].
+pub fn mime_type_for_path(path: &Path) -> String {
+    if path.is_dir() {
+        return "inode/directory".into();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(path_str) = path.to_str()
+            && let Ok((true, stdout, _)) = crate::drives::linux::run_cmd_timeout(
+                "gio",
+                &["info", "-a", "standard::content-type", "--", path_str],
+                std::time::Duration::from_millis(800),
+            )
+        {
+            for line in stdout.lines() {
+                if let Some(rest) = line.trim().strip_prefix("standard::content-type:") {
+                    let mime = rest.trim();
+                    if !mime.is_empty() && mime.contains('/') {
+                        return mime.to_string();
+                    }
+                }
+            }
+        }
+    }
+    guess_mime_from_extension(path).to_string()
+}
+
+/// Lists installed XDG desktop applications for `mime`, sorted with the default app first,
+/// then apps declaring support for `mime` (or its supertype), then other installed apps.
+pub fn apps_for_mime(dirs: &XdgDirs, mime: &str) -> Vec<DesktopApp> {
+    let default_id = default_for(dirs, mime).map(|h| h.desktop_id);
+    let supertype = mime.split_once('/').map(|(t, _)| format!("{t}/*"));
+
+    let lists: Vec<KeyFile> = dirs
+        .mimeapps_files()
+        .into_iter()
+        .filter_map(|file| fs::read_to_string(file).ok())
+        .map(|text| KeyFile::parse(&text))
+        .collect();
+
+    let mut added_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut removed_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for list in &lists {
+        for group in [DEFAULTS, ADDED] {
+            if let Some(v) = list.get(group, mime) {
+                for id in split_ids(&v) {
+                    added_ids.insert(id.to_string());
+                }
+            }
+        }
+        if let Some(v) = list.get(REMOVED, mime) {
+            for id in split_ids(&v) {
+                removed_ids.insert(id.to_string());
+            }
+        }
+    }
+
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut apps = Vec::new();
+
+    for app_dir in dirs.application_dirs() {
+        let Ok(rd) = fs::read_dir(&app_dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let fname = ent.file_name();
+            let id = fname.to_string_lossy().into_owned();
+            if !is_desktop_id(&id) || !seen_ids.insert(id.clone()) {
+                continue;
+            }
+            let path = ent.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let kf = KeyFile::parse(&text);
+            if kf
+                .get("Desktop Entry", "Hidden")
+                .is_some_and(|v| v.trim() == "true")
+                || kf
+                    .get("Desktop Entry", "NoDisplay")
+                    .is_some_and(|v| v.trim() == "true")
+            {
+                continue;
+            }
+            if let Some(ty) = kf.get("Desktop Entry", "Type")
+                && ty.trim() != "Application"
+            {
+                continue;
+            }
+            let Some(exec) = kf
+                .get("Desktop Entry", "Exec")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let name = kf
+                .get("Desktop Entry", "Name")
+                .map(|n| unescape(n.trim()))
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| id.trim_end_matches(".desktop").to_string());
+            let comment = kf
+                .get("Desktop Entry", "Comment")
+                .map(|c| unescape(c.trim()))
+                .filter(|c| !c.is_empty());
+            let terminal = kf
+                .get("Desktop Entry", "Terminal")
+                .is_some_and(|v| v.trim() == "true");
+            let types = listed_types(&text);
+            let is_default = default_id.as_deref() == Some(id.as_str());
+            let declares_mime = types.iter().any(|t| {
+                t == mime || supertype.as_deref() == Some(t.as_str())
+            });
+            let handles_mime = is_default
+                || (!removed_ids.contains(&id)
+                    && (declares_mime || added_ids.contains(&id)));
+
+            apps.push(DesktopApp {
+                desktop_id: id,
+                desktop_path: path,
+                name,
+                comment,
+                exec,
+                terminal,
+                is_default,
+                handles_mime,
+            });
+        }
+    }
+
+    apps.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| b.handles_mime.cmp(&a.handles_mime))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    apps
+}
+
+/// Discovers the MIME type of `path` and all installed desktop apps on this Linux system.
+pub fn apps_for_file(path: &Path) -> (String, Vec<DesktopApp>) {
+    let mime = mime_type_for_path(path);
+    let apps = XdgDirs::from_env()
+        .map(|dirs| apps_for_mime(&dirs, &mime))
+        .unwrap_or_default();
+    (mime, apps)
+}
+
+/// Sets `desktop_id` as the user's default application for `mime` in
+/// `$XDG_CONFIG_HOME/mimeapps.list` (atomic rewrite).
+pub fn set_default_app_for_mime(dirs: &XdgDirs, mime: &str, desktop_id: &str) -> Result<()> {
+    if !is_mime_type(mime) {
+        return Err(WinError::Invalid(format!("invalid MIME type: {mime}")));
+    }
+    if !is_desktop_id(desktop_id) {
+        return Err(WinError::Invalid(format!(
+            "invalid desktop id: {desktop_id}"
+        )));
+    }
+    let file = dirs.user_mimeapps();
+    edit_file(
+        &file,
+        |keys| {
+            let current = keys.get(DEFAULTS, mime);
+            let others = current.as_deref().map(split_ids).into_iter().flatten();
+            let value = join_ids(
+                std::iter::once(desktop_id).chain(others.filter(|id| *id != desktop_id)),
+            );
+            if current == value {
+                return Ok(None);
+            }
+            keys.set(DEFAULTS, mime, value.as_deref());
+            Ok(Some(()))
+        },
+        |_| Ok(()),
+    )?;
+    Ok(())
+}
+
+/// Parses a Desktop Entry `Exec=` line into `(program, args)` with field codes (`%f`, `%F`,
+/// `%u`, `%U`, `%c`, `%k`, `%%`) expanded for `target`, without invoking a shell.
+pub fn expand_exec_args(
+    exec: &str,
+    target: &Path,
+    desktop_path: &Path,
+    app_name: &str,
+) -> Option<(String, Vec<std::ffi::OsString>)> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = exec.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            '\\' if in_quotes => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            other => cur.push(other),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let program = tokens.remove(0);
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    let mut target_inserted = false;
+
+    #[cfg(target_os = "linux")]
+    let target_uri = crate::shell::linux::file_uri(target);
+    #[cfg(not(target_os = "linux"))]
+    let target_uri = format!("file://{}", target.to_string_lossy());
+
+    for tok in tokens {
+        match tok.as_str() {
+            "%f" | "%F" => {
+                args.push(target.as_os_str().to_os_string());
+                target_inserted = true;
+            }
+            "%u" | "%U" => {
+                args.push(std::ffi::OsString::from(&target_uri));
+                target_inserted = true;
+            }
+            "%c" => args.push(std::ffi::OsString::from(app_name)),
+            "%k" => args.push(desktop_path.as_os_str().to_os_string()),
+            // Deprecated or icon field codes are dropped cleanly.
+            "%i" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m" => {}
+            other => {
+                // Handle embedded `%f` / `%u` / `%%` inside an argument (e.g. `--file=%f`).
+                if other.contains('%') {
+                    let mut expanded = String::new();
+                    let mut it = other.chars();
+                    while let Some(ch) = it.next() {
+                        if ch == '%' {
+                            match it.next() {
+                                Some('%') => expanded.push('%'),
+                                Some('f' | 'F') => {
+                                    expanded.push_str(&target.to_string_lossy());
+                                    target_inserted = true;
+                                }
+                                Some('u' | 'U') => {
+                                    expanded.push_str(&target_uri);
+                                    target_inserted = true;
+                                }
+                                Some('c') => expanded.push_str(app_name),
+                                Some('k') => expanded.push_str(&desktop_path.to_string_lossy()),
+                                Some(_) | None => {}
+                            }
+                        } else {
+                            expanded.push(ch);
+                        }
+                    }
+                    if !expanded.is_empty() {
+                        args.push(std::ffi::OsString::from(expanded));
+                    }
+                } else {
+                    args.push(std::ffi::OsString::from(other));
+                }
+            }
+        }
+    }
+
+    if !target_inserted {
+        args.push(target.as_os_str().to_os_string());
+    }
+    Some((program, args))
+}
+
+/// Launches `app` with `target` on Linux using `gio launch` first, falling back to spawning
+/// the parsed `Exec=` argument vector directly (never through a shell).
+#[cfg(target_os = "linux")]
+pub fn launch_desktop_app(app: &DesktopApp, target: &Path) -> Result<()> {
+    use std::process::{Command, Stdio};
+
+    let cwd = if target.is_dir() {
+        Some(target)
+    } else {
+        target.parent().filter(|p| p.is_dir())
+    };
+
+    // Try `gio launch <desktop_file> <target>` first (handles Flatpak, Terminal=true, DBus).
+    let mut gio = Command::new("gio");
+    gio.arg("launch")
+        .arg(&app.desktop_path)
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(dir) = cwd {
+        gio.current_dir(dir);
+    }
+    if let Ok(mut child) = gio.spawn() {
+        let _ = std::thread::Builder::new()
+            .name("reap gio-launch".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+        return Ok(());
+    }
+
+    // Fallback: direct argument-vector spawn from Exec=.
+    let Some((program, args)) =
+        expand_exec_args(&app.exec, target, &app.desktop_path, &app.name)
+    else {
+        return Err(WinError::Invalid(format!(
+            "application {} has no runnable Exec line",
+            app.name
+        )));
+    };
+    let mut cmd = Command::new(&program);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd.spawn().map_err(|source| WinError::Io {
+        op: "launch application",
+        path: PathBuf::from(program),
+        source,
+    })?;
+    let _ = std::thread::Builder::new()
+        .name("reap xdg-app".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn launch_desktop_app(_app: &DesktopApp, _target: &Path) -> Result<()> {
+    Err(WinError::Unsupported)
+}
+
+/// The applications menu entry for ZXraw Explorer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuEntry {
     /// No `zxraw.desktop` is installed.
@@ -1520,5 +1943,65 @@ mod tests {
         assert_eq!(k.render(), "[Default Applications]\na=x\nc=y\n\n[Other]\nb=3\n\n[Added Associations]\nd=z\n");
         k.set(DEFAULTS, "a", None);
         assert_eq!(k.get(DEFAULTS, "a"), None);
+    }
+
+    #[test]
+    fn apps_for_mime_sorts_default_then_matching_then_other_and_skips_hidden() {
+        let e = env(&[]);
+        let d = &e.dirs;
+        let apps_dir = d.data_dirs[1].join("applications");
+        write(
+            &apps_dir.join("gimp.desktop"),
+            "[Desktop Entry]\nType=Application\nName=GIMP\nExec=gimp %U\nMimeType=image/jpeg;image/png;\n",
+        );
+        write(
+            &apps_dir.join("xviewer.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Image Viewer\nExec=xviewer %F\nMimeType=image/jpeg;\n",
+        );
+        write(
+            &apps_dir.join("vlc.desktop"),
+            "[Desktop Entry]\nType=Application\nName=VLC\nExec=vlc %U\nMimeType=video/mp4;\n",
+        );
+        write(
+            &apps_dir.join("hidden.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Hidden\nExec=true\nNoDisplay=true\nMimeType=image/jpeg;\n",
+        );
+        write(
+            &d.user_mimeapps(),
+            "[Default Applications]\nimage/jpeg=xviewer.desktop;\n",
+        );
+
+        let list = apps_for_mime(d, "image/jpeg");
+        let ids: Vec<&str> = list.iter().map(|a| a.desktop_id.as_str()).collect();
+        assert_eq!(ids, ["xviewer.desktop", "gimp.desktop", "vlc.desktop"]);
+        assert!(list[0].is_default && list[0].handles_mime);
+        assert!(!list[1].is_default && list[1].handles_mime);
+        assert!(!list[2].is_default && !list[2].handles_mime);
+
+        set_default_app_for_mime(d, "image/jpeg", "gimp.desktop").unwrap();
+        assert_eq!(id(d, "image/jpeg").as_deref(), Some("gimp.desktop"));
+    }
+
+    #[test]
+    fn expand_exec_args_expands_placeholders_without_shell() {
+        let target = Path::new("/tmp/My Photo.jpg");
+        let desktop = Path::new("/usr/share/applications/gimp.desktop");
+
+        let (prog, args) = expand_exec_args("gimp-2.10 --new-instance %F", target, desktop, "GIMP").unwrap();
+        assert_eq!(prog, "gimp-2.10");
+        assert_eq!(args, ["--new-instance", "/tmp/My Photo.jpg"]);
+
+        let (prog, args) =
+            expand_exec_args("\"/opt/My App/bin\" --title %c %u", target, desktop, "My App")
+                .unwrap();
+        assert_eq!(prog, "/opt/My App/bin");
+        assert_eq!(args[0], "--title");
+        assert_eq!(args[1], "My App");
+        assert!(args[2].to_string_lossy().starts_with("file:///tmp/My"));
+
+        // Exec with no placeholder still gets target appended.
+        let (prog, args) = expand_exec_args("feh --scale-down", target, desktop, "feh").unwrap();
+        assert_eq!(prog, "feh");
+        assert_eq!(args, ["--scale-down", "/tmp/My Photo.jpg"]);
     }
 }

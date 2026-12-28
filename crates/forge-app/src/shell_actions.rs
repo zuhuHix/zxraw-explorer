@@ -9,12 +9,16 @@
 //! progress and errors show in this window.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 
+use egui::{Key, RichText};
 use forge_core::archive::{self, ArchiveFormat};
 use forge_win::MenuVerb;
+use forge_win::xdg_apps::DesktopApp;
 
 use crate::app::ZxrawApp;
 use crate::archive_extract::{ExtractRequest, Place};
+use crate::theme;
 
 /// The verb a command-line switch names (`--extract-here` …), if any.
 pub fn verb_of_switch(argument: &std::ffi::OsStr) -> Option<MenuVerb> {
@@ -199,6 +203,261 @@ pub fn archive_place(sources: &[PathBuf]) -> (PathBuf, String) {
             .unwrap_or_else(|| "Archive".to_string())
     };
     (directory, stem)
+}
+
+// ---------------------------------------------------------------------------------------
+// Linux XDG "Open With..." picker (backed by `forge_win::xdg_apps`)
+// ---------------------------------------------------------------------------------------
+
+/// State of the in-app Linux "Open With…" dialog.
+pub struct OpenWithDialog {
+    pub target: PathBuf,
+    mime: String,
+    apps: Vec<DesktopApp>,
+    loading: bool,
+    filter: String,
+    show_all: bool,
+    make_default: bool,
+    selected_id: Option<String>,
+    focused: bool,
+    rx: Receiver<(String, Vec<DesktopApp>)>,
+}
+
+/// Opens the XDG "Open With…" picker for `target`, discovering installed desktop apps off the
+/// UI thread so the dialog opens immediately.
+pub fn open_with_picker(app: &mut ZxrawApp, target: PathBuf, ctx: egui::Context) {
+    let (tx, rx) = mpsc::channel();
+    let probe_path = target.clone();
+    let _ = std::thread::Builder::new()
+        .name("xdg-open-with".into())
+        .spawn(move || {
+            let result = forge_win::xdg_apps::apps_for_file(&probe_path);
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    app.sidebar.open_with = Some(OpenWithDialog {
+        target,
+        mime: String::new(),
+        apps: Vec::new(),
+        loading: true,
+        filter: String::new(),
+        show_all: false,
+        make_default: false,
+        selected_id: None,
+        focused: false,
+        rx,
+    });
+}
+
+/// Draws the Linux "Open With…" dialog when open.
+pub fn open_with_window(app: &mut ZxrawApp, ctx: &egui::Context) {
+    let Some(dlg) = app.sidebar.open_with.as_mut() else {
+        return;
+    };
+    if let Ok((mime, apps)) = dlg.rx.try_recv() {
+        dlg.loading = false;
+        dlg.mime = mime;
+        dlg.selected_id = apps
+            .iter()
+            .find(|a| a.handles_mime)
+            .or_else(|| apps.first())
+            .map(|a| a.desktop_id.clone());
+        dlg.apps = apps;
+    }
+
+    let enter = ctx.input(|i| i.key_pressed(Key::Enter));
+    let esc = ctx.input(|i| i.key_pressed(Key::Escape));
+    let mut launch_app: Option<DesktopApp> = None;
+    let mut use_portal = false;
+    let mut close = false;
+
+    let file_name = dlg
+        .target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| dlg.target.display().to_string());
+
+    let resp = egui::Modal::new(egui::Id::new("linux-open-with-modal")).show(ctx, |ui| {
+        ui.set_width(440.0);
+        ui.heading(format!("Open \"{file_name}\" with…"));
+        if !dlg.mime.is_empty() {
+            ui.label(RichText::new(&dlg.mime).small().color(theme::muted(ui)));
+        }
+        ui.add_space(6.0);
+
+        let search = ui.add(
+            egui::TextEdit::singleline(&mut dlg.filter)
+                .hint_text("Filter applications…")
+                .desired_width(f32::INFINITY),
+        );
+        if !dlg.focused {
+            search.request_focus();
+            dlg.focused = true;
+        }
+        ui.add_space(6.0);
+
+        if dlg.loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Finding installed applications…");
+            });
+        } else {
+            let needle = dlg.filter.trim().to_ascii_lowercase();
+            let filtering = !needle.is_empty();
+            let recommended: Vec<&DesktopApp> = dlg
+                .apps
+                .iter()
+                .filter(|a| {
+                    a.handles_mime
+                        && (needle.is_empty()
+                            || a.name.to_ascii_lowercase().contains(&needle)
+                            || a.desktop_id.to_ascii_lowercase().contains(&needle))
+                })
+                .collect();
+            let others: Vec<&DesktopApp> = dlg
+                .apps
+                .iter()
+                .filter(|a| {
+                    !a.handles_mime
+                        && (needle.is_empty()
+                            || a.name.to_ascii_lowercase().contains(&needle)
+                            || a.desktop_id.to_ascii_lowercase().contains(&needle))
+                })
+                .collect();
+
+            egui::ScrollArea::vertical()
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    if !recommended.is_empty() {
+                        ui.label(
+                            RichText::new("RECOMMENDED")
+                                .small()
+                                .strong()
+                                .color(theme::muted(ui)),
+                        );
+                        for a in &recommended {
+                            let sel = dlg.selected_id.as_deref() == Some(a.desktop_id.as_str());
+                            let label = if a.is_default {
+                                format!("{}  (default)", a.name)
+                            } else {
+                                a.name.clone()
+                            };
+                            let r = ui.selectable_label(sel, label);
+                            if let Some(c) = &a.comment {
+                                r.clone().on_hover_text(c);
+                            }
+                            if r.clicked() {
+                                dlg.selected_id = Some(a.desktop_id.clone());
+                            }
+                            if r.double_clicked() {
+                                launch_app = Some((*a).clone());
+                            }
+                        }
+                    } else if !filtering {
+                        ui.label(
+                            RichText::new("No recommended apps for this file type.")
+                                .small()
+                                .color(theme::muted(ui)),
+                        );
+                    }
+
+                    if !others.is_empty() {
+                        ui.add_space(6.0);
+                        let expanded = filtering || dlg.show_all || recommended.is_empty();
+                        if !filtering && !recommended.is_empty() {
+                            if ui
+                                .small_button(if dlg.show_all {
+                                    "Hide other applications"
+                                } else {
+                                    "Show other applications…"
+                                })
+                                .clicked()
+                            {
+                                dlg.show_all = !dlg.show_all;
+                            }
+                        }
+                        if expanded {
+                            ui.label(
+                                RichText::new("OTHER APPLICATIONS")
+                                    .small()
+                                    .strong()
+                                    .color(theme::muted(ui)),
+                            );
+                            for a in &others {
+                                let sel =
+                                    dlg.selected_id.as_deref() == Some(a.desktop_id.as_str());
+                                let r = ui.selectable_label(sel, &a.name);
+                                if r.clicked() {
+                                    dlg.selected_id = Some(a.desktop_id.clone());
+                                }
+                                if r.double_clicked() {
+                                    launch_app = Some((*a).clone());
+                                }
+                            }
+                        }
+                    }
+                });
+
+            if !dlg.mime.is_empty() {
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut dlg.make_default,
+                    format!("Always use for {}", dlg.mime),
+                );
+            }
+        }
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let chosen = dlg
+                .selected_id
+                .as_deref()
+                .and_then(|id| dlg.apps.iter().find(|a| a.desktop_id == id))
+                .cloned();
+            if (ui
+                .add_enabled(chosen.is_some(), egui::Button::new("Open"))
+                .clicked()
+                || (enter && chosen.is_some()))
+                && launch_app.is_none()
+            {
+                launch_app = chosen;
+            }
+            if ui
+                .button("System chooser…")
+                .on_hover_text("Ask the desktop portal for its application chooser")
+                .clicked()
+            {
+                use_portal = true;
+            }
+            if ui.button("Cancel").clicked() || esc {
+                close = true;
+            }
+        });
+    });
+
+    if let Some(chosen) = launch_app {
+        let target = dlg.target.clone();
+        let mime = dlg.mime.clone();
+        let make_default = dlg.make_default;
+        app.sidebar.open_with = None;
+        app.ops.spawn_shell("Open with", move || {
+            if make_default
+                && let Some(dirs) = forge_win::xdg_apps::XdgDirs::from_env()
+                && let Err(e) =
+                    forge_win::xdg_apps::set_default_app_for_mime(&dirs, &mime, &chosen.desktop_id)
+            {
+                tracing::warn!("could not save default app: {e}");
+            }
+            forge_win::xdg_apps::launch_desktop_app(&chosen, &target)
+        });
+    } else if use_portal {
+        let target = dlg.target.clone();
+        app.sidebar.open_with = None;
+        app.ops
+            .spawn_shell("Open with", move || forge_win::open_with_dialog(&target));
+    } else if close || resp.should_close() {
+        app.sidebar.open_with = None;
+    }
 }
 
 #[cfg(test)]
