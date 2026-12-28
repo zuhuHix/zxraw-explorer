@@ -1,12 +1,19 @@
-//! Visual design: layered neutral surfaces faintly tinted towards one accent colour (chosen
-//! in Settings › Appearance), soft shadows under everything that floats, gentle rounding.
+//! Visual design: quiet studio graphite/alabaster surfaces subtly tinted towards the user's
+//! accent colour (chosen in Settings › Appearance), disciplined 4px spacing grid, crisp
+//! hairlines, and native vector line icons.
 //!
-//! Surfaces, darkest to lightest in the dark theme: `sunken` (text fields), `chrome` (tab
-//! strip, toolbar, status bar), `sidebar`, `content` (file list, preview) and `raised`
-//! (windows, menus, popups). Code that paints with the accent calls [`accent`].
+//! Surfaces, darkest to lightest in the dark theme: `sunken` (inputs & code), `chrome` (tab
+//! strip, toolbar, sidebar, status bar), `content` (file list, columns, preview) and `raised`
+//! (windows, menus, floating overlays). Code that paints with the accent calls [`accent`].
 
 use egui::{
-    Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Shadow, Stroke, TextStyle, Visuals,
+    Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Sense, Shadow, Stroke, TextStyle, Ui,
+    Visuals, pos2, vec2,
+};
+
+#[allow(unused_imports)]
+pub use crate::icons::{
+    Icon, button as icon_button, paint as paint_icon, segmented as segmented_icons,
 };
 
 use crate::settings::Accent;
@@ -55,35 +62,36 @@ pub struct Palette {
     pub dark: bool,
     /// Accent for indicators, progress, links and accent text; legible on every surface.
     pub accent: Color32,
-    /// Text fields in dialogs.
+    /// Recessed surfaces: text fields, code blocks, segmented control tracks.
     pub sunken: Color32,
-    /// The window itself: tab strip, toolbar, sidebar, status bar and the gutters between
-    /// the content cards.
+    /// The window shell: tab strip, toolbar, sidebar, status bar and card gutters.
     pub chrome: Color32,
     /// Sidebar background; the sidebar sits directly on the chrome.
     pub sidebar: Color32,
-    /// The raised cards that hold the file listing and the preview.
+    /// The primary cards that hold the file listing, Miller columns and preview.
     pub content: Color32,
-    /// Windows, menus and popups.
+    /// Floating surfaces: command palette, Quick Look, modals, menus and popups.
     pub raised: Color32,
     /// Alternate list rows.
     pub stripe: Color32,
-    /// The slim strip behind the details view's column headers.
+    /// Column header strip in details and columns views.
     pub header: Color32,
-    /// Hovered rows and tiles on a card.
+    /// Hovered rows, tiles and icon controls.
     pub hover: Color32,
-    /// Hairline around cards and the active tab.
+    /// Hairline around cards, columns and the active tab.
     pub card_border: Color32,
-    /// Fill of the filter and address pills on the toolbar.
+    /// Fill of the filter and address fields on the toolbar.
     pub field: Color32,
-    /// Body text (labels); readable on every surface.
+    /// Primary body text; readable on every surface.
     pub text: Color32,
+    /// Secondary / muted metadata text (WCAG AA on content and chrome).
+    pub text_muted: Color32,
     pub border: Color32,
     /// Fill behind selected rows.
     pub selection: Color32,
     /// Text on `selection` (WCAG AA).
     pub selection_text: Color32,
-    /// Quiet accent-tinted fill: selected tiles, the active view-mode pill.
+    /// Quiet accent-tinted fill: selected tiles, active segmented control pill.
     pub accent_soft: Color32,
     /// Accent-coloured text on `accent_soft` (WCAG AA).
     pub accent_soft_text: Color32,
@@ -91,75 +99,86 @@ pub struct Palette {
     pub focus: Color32,
     /// Background of the selected sidebar entry (with an accent bar beside it).
     pub nav_selected: Color32,
+    /// Fill behind inline shortcut keycaps.
+    pub keycap_bg: Color32,
+    /// Hairline border around inline shortcut keycaps.
+    pub keycap_border: Color32,
 }
 
 impl Palette {
     pub fn new(dark: bool, accent: Accent) -> Self {
         let base = accent_base(accent);
-        // Surfaces are OKLab lightness levels with a little of the accent's hue, enough
-        // that Green reads green-ish and Purple purple-ish across the whole window.
+        // Subtle OKLab tint keeps neutral studio chrome calm while honouring the accent.
         let tint = |lightness, chroma| surface(lightness, chroma, base);
         if dark {
-            let chroma = 0.018;
-            let content = tint(0.292, chroma);
-            let raised = tint(0.322, chroma);
+            let chroma = 0.010;
+            let content = tint(0.285, chroma);
+            let raised = tint(0.312, chroma);
             let chrome = tint(0.205, chroma);
-            let selection = darken_until(mix(content, base, 0.6), Color32::WHITE, 4.5);
-            let text = tint(0.79, 0.008);
+            let selection = darken_until(mix(content, base, 0.56), Color32::WHITE, 4.5);
+            let text = tint(0.86, 0.005);
+            let text_muted = readable(tint(0.65, 0.006), raised, 4.5);
             // Selected tiles show body text on this tint, so it never gets too bright.
-            let accent_soft = darken_until(mix(content, base, 0.3), text, 4.5);
+            let accent_soft = darken_until(mix(content, base, 0.25), text, 4.5);
             Self {
                 dark,
                 accent: readable(base, raised, 4.5),
-                sunken: tint(0.18, chroma),
+                sunken: tint(0.175, chroma),
                 chrome,
                 sidebar: chrome,
                 content,
                 raised,
-                stripe: tint(0.302, chroma),
-                header: tint(0.262, chroma),
-                hover: tint(0.338, chroma),
-                card_border: tint(0.36, chroma),
-                field: tint(0.255, chroma),
-                // egui's own dark body text (grey 140) is too dim on the raised surfaces.
+                stripe: tint(0.294, chroma),
+                header: tint(0.258, chroma),
+                hover: tint(0.328, chroma),
+                card_border: tint(0.348, chroma),
+                field: tint(0.246, chroma),
                 text,
-                border: tint(0.37, chroma),
+                text_muted,
+                border: tint(0.358, chroma),
                 selection,
                 selection_text: Color32::WHITE,
                 accent_soft,
                 accent_soft_text: readable(mix(base, Color32::WHITE, 0.35), accent_soft, 4.5),
                 focus: Color32::WHITE,
-                nav_selected: tint(0.285, 0.03),
+                nav_selected: tint(0.278, 0.022),
+                keycap_bg: tint(0.232, chroma),
+                keycap_border: tint(0.365, chroma),
             }
         } else {
-            let chroma = 0.012;
-            let chrome = tint(0.935, chroma);
-            let content = tint(0.997, 0.003);
-            let selection = mix(content, base, 0.2);
-            let selection_text = readable(mix(base, Color32::BLACK, 0.7), selection, 4.5);
-            let accent_soft = mix(content, base, 0.14);
-            let nav_selected = tint(0.895, 0.03);
+            let chroma = 0.009;
+            let chrome = tint(0.942, chroma);
+            let content = tint(0.996, 0.002);
+            let selection = mix(content, base, 0.18);
+            let selection_text = readable(mix(base, Color32::BLACK, 0.72), selection, 4.5);
+            let accent_soft = mix(content, base, 0.12);
+            let nav_selected = tint(0.898, 0.022);
+            let text = tint(0.28, 0.008);
+            let text_muted = readable(tint(0.54, 0.008), chrome, 4.5);
             Self {
                 dark,
                 accent: readable(base, chrome, 4.5),
-                sunken: Color32::WHITE,
+                sunken: tint(0.966, 0.005),
                 chrome,
                 sidebar: chrome,
                 content,
                 raised: Color32::WHITE,
-                stripe: tint(0.978, 0.005),
-                header: tint(0.962, 0.008),
-                hover: tint(0.952, 0.014),
-                card_border: tint(0.885, chroma),
+                stripe: tint(0.980, 0.004),
+                header: tint(0.966, 0.006),
+                hover: tint(0.950, 0.011),
+                card_border: tint(0.888, chroma),
                 field: Color32::WHITE,
-                text: tint(0.36, 0.01),
-                border: tint(0.87, chroma),
+                text,
+                text_muted,
+                border: tint(0.875, chroma),
                 selection,
                 selection_text,
                 accent_soft,
                 accent_soft_text: readable(mix(base, Color32::BLACK, 0.45), accent_soft, 4.5),
                 focus: readable(readable(base, selection, 3.0), nav_selected, 3.0),
                 nav_selected,
+                keycap_bg: tint(0.952, 0.006),
+                keycap_border: tint(0.855, chroma),
             }
         }
     }
@@ -182,7 +201,7 @@ pub fn focus_ring(ctx: &egui::Context) -> Color32 {
     palette(ctx).focus
 }
 
-/// Gap between the window edge, the sidebar and the content cards.
+/// Gap between the window edge, the sidebar and the content cards (4px grid).
 const GUTTER: i8 = 8;
 
 /// Frame for the tab strip, toolbar and status bar: plain chrome.
@@ -196,7 +215,7 @@ pub fn sidebar_frame(ctx: &egui::Context) -> Frame {
         .fill(palette(ctx).sidebar)
         .inner_margin(Margin {
             left: GUTTER,
-            right: 2,
+            right: 4,
             top: 4,
             bottom: 4,
         })
@@ -209,7 +228,7 @@ pub fn content_frame(ctx: &egui::Context) -> Frame {
         Margin {
             left: GUTTER,
             right: GUTTER,
-            top: 2,
+            top: 4,
             bottom: GUTTER,
         },
     )
@@ -222,43 +241,37 @@ pub fn content_side_frame(ctx: &egui::Context) -> Frame {
         Margin {
             left: 0,
             right: GUTTER,
-            top: 2,
+            top: 4,
             bottom: GUTTER,
         },
     )
 }
 
 /// The raised, rounded card that holds a file listing or the preview. `highlight` gives it
-/// a faint accent edge and glow (the focused pane in dual-pane mode).
+/// a crisp accent hairline border (the focused pane in dual-pane mode), with no glow.
 pub fn card_frame(ctx: &egui::Context, highlight: bool) -> Frame {
     let p = palette(ctx);
-    let (stroke, shadow) = if highlight {
-        (
-            Stroke::new(1.0, p.accent.gamma_multiply(0.7)),
-            Shadow {
-                offset: [0, 0],
-                blur: 14,
-                spread: 0,
-                color: p.accent.gamma_multiply(if p.dark { 0.3 } else { 0.25 }),
-            },
-        )
+    let stroke = if highlight {
+        Stroke::new(1.5, p.accent.gamma_multiply(0.8))
     } else {
-        (
-            Stroke::new(1.0, p.card_border),
-            Shadow {
-                offset: [0, 2],
-                blur: 12,
-                spread: 0,
-                color: Color32::from_black_alpha(if p.dark { 110 } else { 22 }),
-            },
-        )
+        Stroke::new(1.0, p.card_border)
+    };
+    let shadow = if p.dark {
+        Shadow::NONE
+    } else {
+        Shadow {
+            offset: [0, 1],
+            blur: 4,
+            spread: 0,
+            color: Color32::from_black_alpha(12),
+        }
     };
     Frame::new()
         .fill(p.content)
         .stroke(stroke)
         .shadow(shadow)
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(6))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(8))
 }
 
 /// Shows `add_contents` in a [`card_frame`] that fills the available space.
@@ -284,11 +297,15 @@ pub fn clip_to_width<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::
     child.shrink_clip_rect(rect);
     let r = add_contents(&mut child);
     let bottom = child.min_rect().bottom().min(rect.bottom());
-    ui.advance_cursor_after_rect(egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), bottom)));
+    ui.advance_cursor_after_rect(egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2(rect.right(), bottom),
+    ));
     r
 }
 
-/// A toolbar toggle: a ghost icon button that becomes an accent-tinted pill when `selected`.
+/// A toolbar toggle: a ghost button that becomes an accent-tinted control when `selected`.
+#[allow(dead_code)]
 pub fn pill_toggle(ui: &mut egui::Ui, selected: bool, icon: &str) -> egui::Response {
     let p = palette(ui.ctx());
     let button = if selected {
@@ -301,13 +318,13 @@ pub fn pill_toggle(ui: &mut egui::Ui, selected: bool, icon: &str) -> egui::Respo
     ui.add(
         button
             .selected(selected)
-            .corner_radius(CornerRadius::same(12))
-            .min_size(egui::vec2(32.0, 24.0)),
+            .corner_radius(CornerRadius::same(8))
+            .min_size(egui::vec2(28.0, 28.0)),
     )
 }
 
-/// Styles text fields in `ui` as the toolbar's rounded pills: a hairline at rest and an
-/// accent outline while focused.
+/// Styles text fields in `ui` as crisp toolbar inputs: hairline at rest and accent outline
+/// while focused (8px radius, 4px grid).
 pub fn pill_field_style(ui: &mut egui::Ui) {
     let p = palette(ui.ctx());
     let v = ui.visuals_mut();
@@ -316,9 +333,10 @@ pub fn pill_field_style(ui: &mut egui::Ui) {
         &mut v.widgets.hovered,
         &mut v.widgets.active,
     ] {
-        state.corner_radius = CornerRadius::same(13);
+        state.corner_radius = CornerRadius::same(8);
     }
     v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.card_border);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.border);
     v.selection.stroke = Stroke::new(1.5, p.accent);
 }
 
@@ -326,22 +344,15 @@ pub fn pill_field_style(ui: &mut egui::Ui) {
 pub fn ghost_button(icon: &str) -> egui::Button<'_> {
     egui::Button::new(icon)
         .frame_when_inactive(false)
-        .corner_radius(CornerRadius::same(7))
-        .min_size(egui::vec2(28.0, 24.0))
+        .corner_radius(CornerRadius::same(8))
+        .min_size(egui::vec2(28.0, 28.0))
 }
 
-/// Paints a soft glow of `color` around `rect` (the bar under the active tab).
-pub fn paint_glow(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
-    let glow = Shadow {
-        offset: [0, 0],
-        blur: 10,
-        spread: 1,
-        color: color.gamma_multiply(0.55),
-    };
-    painter.add(glow.as_shape(rect, CornerRadius::same(2)));
-}
+/// Retained for API compatibility; intentionally a no-op so chrome stays free of glows.
+#[allow(dead_code)]
+pub fn paint_glow(_painter: &egui::Painter, _rect: egui::Rect, _color: Color32) {}
 
-/// Paints `rect` with a left-to-right gradient from `from` to `to`.
+/// Paints `rect` with a left-to-right tone shift from `from` to `to`.
 pub fn paint_hgradient(painter: &egui::Painter, rect: egui::Rect, from: Color32, to: Color32) {
     let mut mesh = egui::Mesh::default();
     mesh.colored_vertex(rect.left_top(), from);
@@ -353,18 +364,107 @@ pub fn paint_hgradient(painter: &egui::Painter, rect: egui::Rect, from: Color32,
     painter.add(mesh);
 }
 
-/// The far end of the accent gradient (drive usage bar): the accent, a little lighter and
-/// turned ~35° in hue.
+/// The far end of a subtle single-hue tone shift (drive usage bar): keeps the same hue
+/// with a small lightness step instead of shifting across hues.
 pub fn accent_gradient_end(ctx: &egui::Context) -> Color32 {
     let [l, a, b] = to_oklab(accent(ctx));
-    let (sin, cos) = 0.6_f32.sin_cos();
-    from_oklab([l + 0.04, a * cos - b * sin, a * sin + b * cos])
+    from_oklab([(l + 0.03).min(0.95), a, b])
 }
 
-/// Icons of plain files and documents: a grey leaning towards the accent.
+/// Icons of plain files and documents: a calm neutral tinted lightly toward the accent.
 pub fn neutral_icon(ctx: &egui::Context) -> Color32 {
     let p = palette(ctx);
-    mix(mix(p.text, p.chrome, 0.25), p.accent, 0.3)
+    mix(p.text_muted, p.accent, 0.12)
+}
+
+/// Primary filled action button (used in modals and empty/confirmation states).
+pub fn primary_button<'a>(ctx: &egui::Context, label: &'a str) -> egui::Button<'a> {
+    let p = palette(ctx);
+    let (fill, fg) = if p.dark {
+        (p.selection, p.selection_text)
+    } else {
+        (p.accent, Color32::WHITE)
+    };
+    egui::Button::new(egui::RichText::new(label).color(fg))
+        .fill(fill)
+        .stroke(Stroke::new(1.0, fill))
+        .corner_radius(CornerRadius::same(8))
+        .min_size(vec2(72.0, 28.0))
+}
+
+/// Quiet secondary action button.
+pub fn secondary_button<'a>(ctx: &egui::Context, label: &'a str) -> egui::Button<'a> {
+    let p = palette(ctx);
+    egui::Button::new(egui::RichText::new(label).color(p.text))
+        .fill(p.raised)
+        .stroke(Stroke::new(1.0, p.card_border))
+        .corner_radius(CornerRadius::same(8))
+        .min_size(vec2(72.0, 28.0))
+}
+
+/// Destructive primary action button.
+pub fn danger_button<'a>(label: &'a str) -> egui::Button<'a> {
+    let fill = Color32::from_rgb(196, 56, 62);
+    egui::Button::new(egui::RichText::new(label).color(Color32::WHITE))
+        .fill(fill)
+        .stroke(Stroke::new(1.0, fill))
+        .corner_radius(CornerRadius::same(8))
+        .min_size(vec2(72.0, 28.0))
+}
+
+/// Renders an inline keyboard shortcut keycap (signature detail for palette & Quick Look).
+pub fn keycap(ui: &mut Ui, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let p = palette(ui.ctx());
+    let font = FontId::monospace(11.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, p.text_muted);
+    let pad = vec2(6.0, 2.0);
+    let size = vec2((galley.size().x + pad.x * 2.0).max(20.0), 20.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(4), p.keycap_bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, p.keycap_border),
+        egui::StrokeKind::Inside,
+    );
+    let pos = pos2(
+        rect.center().x - galley.size().x / 2.0,
+        rect.center().y - galley.size().y / 2.0,
+    );
+    ui.painter().galley(pos, galley, p.text_muted);
+}
+
+/// Renders a multi-key shortcut like `Ctrl+Shift+3` as separate compact keycaps,
+/// preserving canonical left-to-right modifier order even inside a right-to-left layout.
+pub fn keycap_chord(ui: &mut Ui, chord: &str) {
+    if chord.is_empty() {
+        return;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    // Preserve trailing `+` key (e.g. `Ctrl++`).
+    if let Some(prefix) = chord.strip_suffix("++") {
+        parts.extend(prefix.split('+').filter(|s| !s.is_empty()));
+        parts.push("+");
+    } else if chord == "+" {
+        parts.push("+");
+    } else {
+        parts.extend(chord.split('+').filter(|s| !s.is_empty()));
+    }
+    if ui.layout().main_dir() == egui::Direction::RightToLeft {
+        parts.reverse();
+    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for part in parts {
+            keycap(ui, part);
+        }
+    });
 }
 
 fn palette_id() -> egui::Id {
@@ -379,39 +479,40 @@ pub fn apply(ctx: &egui::Context, dark: bool, accent: Accent, scale: f32) {
     } else {
         Visuals::light()
     };
-    let tint = |lightness| surface(lightness, 0.018, accent_base(accent));
+    let chroma = if dark { 0.010 } else { 0.009 };
+    let tint = |lightness| surface(lightness, chroma, accent_base(accent));
     v.panel_fill = p.chrome;
     v.window_fill = p.raised;
     v.extreme_bg_color = p.sunken;
     v.faint_bg_color = p.stripe;
-    v.code_bg_color = p.stripe;
-    v.window_stroke = Stroke::new(1.0, if dark { tint(0.4) } else { tint(0.86) });
+    v.code_bg_color = p.sunken;
+    v.window_stroke = Stroke::new(1.0, if dark { tint(0.38) } else { tint(0.86) });
     v.hyperlink_color = p.accent;
     v.widgets.noninteractive.fg_stroke.color = p.text;
+    v.weak_text_color = Some(p.text_muted);
     v.text_cursor.stroke = Stroke::new(2.0, p.accent);
     // Keep selected list rows opaque, with text colors that retain WCAG AA contrast.
     v.selection.bg_fill = p.selection;
     v.selection.stroke = Stroke::new(1.0, p.selection_text);
 
-    // Widgets: a quiet raised fill at rest, a soft lift on hover, a dip when pressed; no
-    // outline flash or growth on hover.
+    // Widgets: quiet neutral steps at rest, hover and press; crisp hairlines, no glow.
     let (rest, hover, press, rest_edge, hover_edge, rail) = if dark {
         (
-            tint(0.36),
-            tint(0.4),
-            tint(0.335),
-            tint(0.4),
-            tint(0.46),
-            tint(0.37),
+            tint(0.34),
+            tint(0.38),
+            tint(0.315),
+            tint(0.39),
+            tint(0.45),
+            tint(0.35),
         )
     } else {
         (
             Color32::WHITE,
             tint(0.952),
             tint(0.925),
-            tint(0.86),
-            tint(0.8),
-            tint(0.9),
+            tint(0.865),
+            tint(0.805),
+            tint(0.90),
         )
     };
     let w = &mut v.widgets;
@@ -430,7 +531,7 @@ pub fn apply(ctx: &egui::Context, dark: bool, accent: Accent, scale: f32) {
     w.open.weak_bg_fill = hover;
     w.open.bg_fill = hover;
     w.open.bg_stroke = Stroke::new(1.0, hover_edge);
-    let r = CornerRadius::same(5);
+    let r = CornerRadius::same(6);
     for state in [
         &mut w.noninteractive,
         &mut w.inactive,
@@ -442,34 +543,33 @@ pub fn apply(ctx: &egui::Context, dark: bool, accent: Accent, scale: f32) {
         state.expansion = 0.0;
     }
 
-    // Depth: soft, offset shadows under windows and popups; deeper in the dark theme where
-    // a lighter surface alone reads less clearly.
-    let shade = if dark { 140 } else { 64 };
+    // Soft neutral elevation shadows for floating overlays/menus only.
+    let shade = if dark { 110 } else { 36 };
     v.window_shadow = Shadow {
-        offset: [0, 10],
-        blur: 32,
+        offset: [0, 8],
+        blur: 24,
         spread: 0,
         color: Color32::from_black_alpha(shade),
     };
     v.popup_shadow = Shadow {
-        offset: [0, 6],
-        blur: 18,
+        offset: [0, 4],
+        blur: 14,
         spread: 0,
         color: Color32::from_black_alpha(shade / 4 * 3),
     };
-    v.window_corner_radius = CornerRadius::same(10);
+    v.window_corner_radius = CornerRadius::same(12);
     v.menu_corner_radius = CornerRadius::same(8);
     v.slider_trailing_fill = true;
     ctx.set_visuals(v);
 
     ctx.global_style_mut(|s| {
-        s.spacing.item_spacing = egui::vec2(6.0, 4.0);
-        s.spacing.button_padding = egui::vec2(8.0, 3.0);
-        s.spacing.interact_size.y = 22.0;
+        s.spacing.item_spacing = egui::vec2(8.0, 4.0);
+        s.spacing.button_padding = egui::vec2(8.0, 4.0);
+        s.spacing.interact_size.y = 24.0;
         s.text_styles = [
             (
                 TextStyle::Small,
-                FontId::new(11.0, FontFamily::Proportional),
+                FontId::new(11.5, FontFamily::Proportional),
             ),
             (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
             (
@@ -478,11 +578,11 @@ pub fn apply(ctx: &egui::Context, dark: bool, accent: Accent, scale: f32) {
             ),
             (
                 TextStyle::Heading,
-                FontId::new(17.0, FontFamily::Proportional),
+                FontId::new(16.0, FontFamily::Proportional),
             ),
             (
                 TextStyle::Monospace,
-                FontId::new(12.5, FontFamily::Monospace),
+                FontId::new(12.0, FontFamily::Monospace),
             ),
         ]
         .into();
@@ -491,29 +591,26 @@ pub fn apply(ctx: &egui::Context, dark: bool, accent: Accent, scale: f32) {
 }
 
 pub fn muted(ui: &egui::Ui) -> Color32 {
-    ui.visuals().weak_text_color()
+    palette(ui.ctx()).text_muted
 }
 
-/// Paints the accent bar marking the selected sidebar entry or tab: a short rounded pill
-/// along the left edge (`vertical`) or the bottom edge of `rect`.
+/// Paints the accent bar marking the selected sidebar entry or tab: a crisp rounded bar
+/// along the left edge (`vertical`) or bottom edge of `rect`, with no glow.
 pub fn paint_indicator(ui: &egui::Ui, rect: egui::Rect, vertical: bool) {
     let accent = accent(ui.ctx());
     let bar = if vertical {
-        let h = (rect.height() * 0.55).clamp(10.0, 18.0);
+        let h = (rect.height() * 0.55).clamp(12.0, 18.0);
         egui::Rect::from_center_size(
             egui::pos2(rect.left() + 1.5, rect.center().y),
             egui::vec2(3.0, h),
         )
     } else {
-        let w = (rect.width() * 0.4).clamp(12.0, 28.0);
+        let w = (rect.width() * 0.36).clamp(12.0, 24.0);
         egui::Rect::from_center_size(
             egui::pos2(rect.center().x, rect.bottom() - 1.5),
-            egui::vec2(w, 3.0),
+            egui::vec2(w, 2.5),
         )
     };
-    if !vertical {
-        paint_glow(ui.painter(), bar, accent);
-    }
     ui.painter().rect_filled(bar, CornerRadius::same(2), accent);
 }
 
@@ -667,6 +764,20 @@ mod tests {
                 assert!(
                     ratio >= 4.5,
                     "accent ratio {ratio:.2} on {surface:?} ({accent:?}, dark={})",
+                    p.dark
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn muted_text_meets_wcag_aa_on_primary_surfaces() {
+        for (accent, p) in palettes() {
+            for surface in [p.chrome, p.content, p.raised] {
+                let ratio = contrast_ratio(p.text_muted, surface);
+                assert!(
+                    ratio >= 4.5,
+                    "muted text ratio {ratio:.2} on {surface:?} ({accent:?}, dark={})",
                     p.dark
                 );
             }

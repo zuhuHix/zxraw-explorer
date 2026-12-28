@@ -1,20 +1,30 @@
-//! Address bar: clickable breadcrumb segments, switching to an editable text field with
-//! folder autocomplete on click or Ctrl+L.
+//! Address bar: clickable segmented breadcrumbs with Linux `/` root, middle-segment
+//! elision, drag-and-drop onto parent crumbs, and editable text field with autocomplete.
 
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
-use egui::{Key, RichText, Ui};
+use egui::{CornerRadius, FontId, Key, Margin, RichText, Sense, Stroke, Ui, vec2};
 
 use crate::app::ZxrawApp;
+use crate::icons::{self, Icon};
+use crate::theme;
 
-fn segments(path: &Path) -> Vec<(String, PathBuf)> {
+/// Splits `path` into clickable `(label, target)` breadcrumb segments.
+/// On Unix, preserves `/` as the first clickable root segment.
+pub fn segments(path: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     let mut acc = PathBuf::new();
     for c in path.components() {
         acc.push(c.as_os_str());
         let label = match c {
             std::path::Component::Prefix(p) => p.as_os_str().to_string_lossy().into_owned(),
-            std::path::Component::RootDir => continue,
+            std::path::Component::RootDir => {
+                if cfg!(unix) {
+                    "/".to_owned()
+                } else {
+                    continue;
+                }
+            }
             other => other.as_os_str().to_string_lossy().into_owned(),
         };
         // Make "C:" navigable as "C:\".
@@ -30,13 +40,47 @@ fn segments(path: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
+/// Computes which middle segment range `hidden = 1..tail_start` should collapse into a
+/// clickable `…` dropdown so the root segment (`0`) and the rightmost segments (current
+/// folder + nearest parents) always fit cleanly inside `available_width`.
+/// Returns `None` when all segments fit without elision.
+pub fn elide_middle(
+    widths: &[f32],
+    available_width: f32,
+    chevron_w: f32,
+    overflow_w: f32,
+) -> Option<std::ops::Range<usize>> {
+    let n = widths.len();
+    if n <= 2 {
+        return None;
+    }
+    let total: f32 = widths.iter().sum::<f32>() + chevron_w * (n - 1) as f32;
+    if total <= available_width {
+        return None;
+    }
+    // Reserve space for segment 0 (root), `…` pill, and two chevrons around `…`.
+    let fixed = widths[0] + overflow_w + chevron_w * 2.0;
+    let budget = (available_width - fixed).max(0.0);
+    // Always keep at least the final (current) segment visible.
+    let mut used = widths[n - 1];
+    let mut tail_start = n - 1;
+    while tail_start > 1 {
+        let needed = widths[tail_start - 1] + chevron_w;
+        if used + needed > budget {
+            break;
+        }
+        used += needed;
+        tail_start -= 1;
+    }
+    (tail_start > 1).then_some(1..tail_start)
+}
+
 /// Completion reads run on the UI thread, and a server or share that is offline can block a
 /// directory read for tens of seconds. So nothing that starts like a UNC or device path
 /// (`\\server\`, `//server/`, `\\?\UNC\…`, `\\.\…`) is read, even before a share is typed,
 /// and neither is a mapped network drive.
 fn completes_on_ui_thread(dir: &str) -> bool {
-    let unc_like = dir.starts_with(['\\', '/'])
-        && dir[1..].starts_with(['\\', '/']);
+    let unc_like = dir.starts_with(['\\', '/']) && dir[1..].starts_with(['\\', '/']);
     !unc_like && !forge_core::netpath::is_network_path(Path::new(dir))
 }
 
@@ -68,67 +112,189 @@ fn completions(text: &str) -> Vec<String> {
     v
 }
 
+fn append_sep(path: &str) -> String {
+    if path.ends_with(MAIN_SEPARATOR) {
+        path.to_owned()
+    } else {
+        format!("{path}{MAIN_SEPARATOR}")
+    }
+}
+
+fn paint_chevron(ui: &mut Ui, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(14.0, 22.0), Sense::hover());
+    icons::paint(ui.painter(), rect.center(), 9.0, Icon::ChevronRight, color);
+}
+
+fn draw_crumb(
+    ui: &mut Ui,
+    palette: theme::Palette,
+    is_current: bool,
+    label: &str,
+    target: &Path,
+    nav: &mut Option<PathBuf>,
+    add_network: &mut Option<PathBuf>,
+    drop_transfer: &mut Option<(Vec<PathBuf>, PathBuf, bool)>,
+) {
+    let text = if is_current {
+        RichText::new(label).color(palette.text)
+    } else {
+        RichText::new(label).color(palette.text_muted)
+    };
+    let r = ui.add(
+        egui::Button::new(text)
+            .frame_when_inactive(false)
+            .corner_radius(CornerRadius::same(6))
+            .min_size(vec2(0.0, 22.0)),
+    );
+    let (hovering, transfer) = crate::dnd::folder_drop(&r, target);
+    if hovering {
+        ui.painter().rect_stroke(
+            r.rect,
+            CornerRadius::same(6),
+            Stroke::new(1.5, palette.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if let Some((paths, copy)) = transfer {
+        *drop_transfer = Some((paths, target.to_path_buf(), copy));
+    }
+    if r.clicked() {
+        *nav = Some(target.to_path_buf());
+    }
+    if forge_core::netpath::is_unc(target) {
+        r.context_menu(|ui| {
+            if ui.button("Add to Network…").clicked() {
+                *add_network = Some(target.to_path_buf());
+                ui.close();
+            }
+        });
+    }
+}
+
 pub fn address_bar(app: &mut ZxrawApp, ui: &mut Ui) {
     let editing = app.pane().editing_path.is_some() || app.focus_address;
     if !editing {
         let path = app.pane().path.clone();
-        let palette = crate::theme::palette(ui.ctx());
+        let palette = theme::palette(ui.ctx());
         let frame = egui::Frame::new()
             .fill(palette.field)
-            .stroke(egui::Stroke::new(1.0, palette.card_border))
-            .corner_radius(13)
-            .inner_margin(egui::Margin::symmetric(6, 1));
-        let resp = frame
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    let segs = segments(&path);
-                    let mut nav = None;
-                    let mut add_network = None;
-                    for (i, (label, target)) in segs.iter().enumerate() {
-                        if i > 0 {
-                            ui.label(RichText::new(" › ").weak());
-                        }
-                        let r = ui.add(
-                            egui::Button::new(label.as_str())
-                                .frame_when_inactive(false)
-                                .corner_radius(9),
+            .stroke(Stroke::new(1.0, palette.card_border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(6, 2));
+        let mut drop_transfer: Option<(Vec<PathBuf>, PathBuf, bool)> = None;
+        let mut nav: Option<PathBuf> = None;
+        let mut add_network: Option<PathBuf> = None;
+        let mut start_edit = false;
+
+        frame.show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height(24.0);
+            let avail_w = (ui.available_width() - 28.0).max(80.0);
+            let segs = segments(&path);
+            let font = FontId::proportional(13.0);
+            let seg_widths: Vec<f32> = segs
+                .iter()
+                .map(|(label, _)| {
+                    ui.painter()
+                        .layout_no_wrap(label.clone(), font.clone(), palette.text)
+                        .size()
+                        .x
+                        + 14.0
+                })
+                .collect();
+            let hidden = elide_middle(&seg_widths, avail_w, 14.0, 28.0);
+            let last_idx = segs.len().saturating_sub(1);
+            let sep_col = palette.text_muted.gamma_multiply(0.7);
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                if let Some(range) = hidden {
+                    if let Some((label, target)) = segs.first() {
+                        draw_crumb(
+                            ui,
+                            palette,
+                            0 == last_idx,
+                            label,
+                            target,
+                            &mut nav,
+                            &mut add_network,
+                            &mut drop_transfer,
                         );
-                        if r.clicked() {
-                            nav = Some(target.clone());
-                        }
-                        if forge_core::netpath::is_unc(target) {
-                            r.context_menu(|ui| {
-                                if ui.button("Add to Network…").clicked() {
-                                    add_network = Some(target.clone());
+                    }
+                    paint_chevron(ui, sep_col);
+                    let overflow_btn = ui.add(
+                        egui::Button::new(RichText::new("…").color(palette.text_muted))
+                            .frame_when_inactive(false)
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(vec2(24.0, 22.0)),
+                    );
+                    let popup_id = ui.id().with("crumb-overflow");
+                    if overflow_btn.clicked() {
+                        egui::Popup::toggle_id(ui.ctx(), popup_id);
+                    }
+                    egui::Popup::from_toggle_button_response(&overflow_btn)
+                        .id(popup_id)
+                        .show(|ui| {
+                            ui.set_min_width(180.0);
+                            for (label, target) in &segs[range.clone()] {
+                                if ui.button(label.as_str()).clicked() {
+                                    nav = Some(target.clone());
                                     ui.close();
                                 }
-                            });
-                        }
-                    }
-                    if let Some(t) = nav {
-                        app.navigate(t);
-                    }
-                    if let Some(t) = add_network {
-                        crate::sidebar::network::open_add_dialog(
-                            app,
-                            t.to_string_lossy().into_owned(),
+                            }
+                        });
+                    for (offset, (label, target)) in segs[range.end..].iter().enumerate() {
+                        paint_chevron(ui, sep_col);
+                        draw_crumb(
+                            ui,
+                            palette,
+                            range.end + offset == last_idx,
+                            label,
+                            target,
+                            &mut nav,
+                            &mut add_network,
+                            &mut drop_transfer,
                         );
                     }
-                    // Click on the blank part of the bar to edit.
-                    let rest = ui.allocate_response(
-                        egui::vec2(ui.available_width(), 20.0),
-                        egui::Sense::click(),
-                    );
-                    if rest.clicked() {
-                        app.pane_mut().editing_path = Some(path.to_string_lossy().into_owned());
-                        app.focus_address = true;
+                } else {
+                    for (idx, (label, target)) in segs.iter().enumerate() {
+                        if idx > 0 {
+                            paint_chevron(ui, sep_col);
+                        }
+                        draw_crumb(
+                            ui,
+                            palette,
+                            idx == last_idx,
+                            label,
+                            target,
+                            &mut nav,
+                            &mut add_network,
+                            &mut drop_transfer,
+                        );
                     }
-                });
-            })
-            .response;
-        let _ = resp;
+                }
+                // Click on the blank part of the bar to edit.
+                let rest_w = ui.available_width().max(16.0);
+                let rest = ui.allocate_response(vec2(rest_w, 22.0), Sense::click());
+                if rest.clicked() {
+                    start_edit = true;
+                }
+            });
+        });
+
+        if let Some((paths, target, copy)) = drop_transfer {
+            crate::actions::transfer(app, paths, target, copy);
+        }
+        if let Some(t) = nav {
+            app.navigate(t);
+        }
+        if let Some(t) = add_network {
+            crate::sidebar::network::open_add_dialog(app, t.to_string_lossy().into_owned());
+        }
+        if start_edit {
+            app.pane_mut().editing_path = Some(path.to_string_lossy().into_owned());
+            app.focus_address = true;
+        }
         return;
     }
 
@@ -138,16 +304,22 @@ pub fn address_bar(app: &mut ZxrawApp, ui: &mut Ui) {
         .clone()
         .unwrap_or_else(|| app.pane().path.to_string_lossy().into_owned());
     let id = egui::Id::new("address-edit");
-    let r = ui.add(
-        egui::TextEdit::singleline(&mut text)
-            .id(id)
-            .desired_width(ui.available_width())
-            .hint_text(if cfg!(windows) {
-                "Type a path, e.g. D:\\Shoots or \\\\server\\share"
-            } else {
-                "Type a path, e.g. /home/you/Pictures"
-            }),
-    );
+    let r = ui
+        .scope(|ui| {
+            theme::pill_field_style(ui);
+            ui.add(
+                egui::TextEdit::singleline(&mut text)
+                    .id(id)
+                    .desired_width(ui.available_width())
+                    .margin(Margin::symmetric(8, 4))
+                    .hint_text(if cfg!(windows) {
+                        "Path (e.g. D:\\Shoots)"
+                    } else {
+                        "Path (e.g. /home/user/Pictures)"
+                    }),
+            )
+        })
+        .inner;
     if app.focus_address {
         r.request_focus();
         if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) {
@@ -172,24 +344,31 @@ pub fn address_bar(app: &mut ZxrawApp, ui: &mut Ui) {
     };
     if tab {
         if let Some(first) = comps.first() {
-            text = format!("{first}\\");
+            text = append_sep(first);
             ui.ctx().memory_mut(|m| m.request_focus(id));
         }
     }
     if r.has_focus() && !comps.is_empty() {
         egui::Area::new(id.with("ac"))
-            .fixed_pos(r.rect.left_bottom() + egui::vec2(0.0, 2.0))
+            .fixed_pos(r.rect.left_bottom() + vec2(0.0, 4.0))
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(r.rect.width().min(600.0));
-                    for c in &comps {
-                        if ui.selectable_label(false, c).clicked() {
-                            text = format!("{c}\\");
+                egui::Frame::popup(ui.style())
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(r.rect.width().min(600.0));
+                        for c in &comps {
+                            if ui.selectable_label(false, c).clicked() {
+                                text = append_sep(c);
+                            }
                         }
-                    }
-                    ui.label(RichText::new("Tab to complete").small().weak());
-                });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            theme::keycap(ui, "Tab");
+                            ui.label(RichText::new("Complete").small().color(theme::muted(ui)));
+                        });
+                    });
             });
     }
 
@@ -232,9 +411,37 @@ mod tests {
     fn local_folders_still_complete() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("Shoots")).unwrap();
-        // Windows splits on `\` or `/`; Linux has only `/` (a `\` is an ordinary name byte).
-        let sep = if cfg!(windows) { r"\" } else { "/" };
-        let text = format!("{}{sep}Sh", dir.path().display());
-        assert_eq!(completions(&text), vec![format!("{}{sep}Shoots", dir.path().display())]);
+        let text = format!("{}{}Sh", dir.path().display(), MAIN_SEPARATOR);
+        assert_eq!(
+            completions(&text),
+            vec![format!("{}{}Shoots", dir.path().display(), MAIN_SEPARATOR)]
+        );
+        assert_eq!(
+            append_sep("/home/user/Shoots"),
+            format!("/home/user/Shoots{MAIN_SEPARATOR}")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_root_segment_is_preserved() {
+        let segs = segments(Path::new("/home/zuhu/Pictures"));
+        assert_eq!(segs[0], ("/".into(), PathBuf::from("/")));
+        assert_eq!(segs[1], ("home".into(), PathBuf::from("/home")));
+        assert_eq!(segs[3], ("Pictures".into(), PathBuf::from("/home/zuhu/Pictures")));
+        assert_eq!(segments(Path::new("/")), vec![("/".into(), PathBuf::from("/"))]);
+    }
+
+    #[test]
+    fn middle_elision_keeps_root_and_trailing_segments() {
+        let widths = [28.0, 60.0, 60.0, 120.0, 80.0, 90.0];
+        // Plenty of room: no elision.
+        assert_eq!(elide_middle(&widths, 700.0, 14.0, 28.0), None);
+        // Tight width: collapses middle indices starting at 1 while keeping root + tail.
+        let hidden = elide_middle(&widths, 260.0, 14.0, 28.0).unwrap();
+        assert_eq!(hidden.start, 1);
+        assert!(hidden.end >= 2 && hidden.end < widths.len());
+        // Very narrow: collapses everything between root and last segment.
+        assert_eq!(elide_middle(&widths, 40.0, 14.0, 28.0), Some(1..5));
     }
 }

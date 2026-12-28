@@ -403,6 +403,23 @@ impl Actions {
             folder_sizes: &self.folder_sizes,
         }
     }
+
+    pub fn columns_providers(
+        &mut self,
+    ) -> (GridProvider<'_>, crate::columns_view::ColumnsPreviewCtx<'_>) {
+        (
+            GridProvider {
+                thumbs: &mut self.thumbs,
+                annotations: &self.library.annotations,
+                git: &self.git,
+                folder_sizes: &self.folder_sizes,
+            },
+            crate::columns_view::ColumnsPreviewCtx {
+                text_preview: &mut self.text_preview,
+                meta: &mut self.meta,
+            },
+        )
+    }
 }
 
 pub fn modal_open(app: &ZxrawApp) -> bool {
@@ -2021,8 +2038,8 @@ pub fn status_widgets(app: &mut ZxrawApp, ui: &mut Ui) {
             .filter_map(|j| j.progress.snapshot().fraction())
             .next();
         match fr {
-            Some(f) => format!("⟳ {running} operation(s) · {:.0}%", f * 100.0),
-            None => format!("⟳ {running} operation(s)"),
+            Some(f) => format!("{running} operation(s) · {:.0}%", f * 100.0),
+            None => format!("{running} operation(s)"),
         }
     } else {
         "Operations".to_string()
@@ -2033,11 +2050,13 @@ pub fn status_widgets(app: &mut ZxrawApp, ui: &mut Ui) {
     if let Some(cb) = &app.ops.clipboard {
         ui.label(
             RichText::new(format!(
-                "📋 {} {}",
+                "{} {}",
                 cb.paths.len(),
                 if cb.cut { "cut" } else { "copied" }
             ))
-            .weak(),
+            .small()
+            .monospace()
+            .color(crate::theme::muted(ui)),
         );
     }
 }

@@ -2,8 +2,8 @@
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontId, Id, Layout, Rect, RichText, Sense, Stroke, Ui,
-    UiBuilder, pos2, vec2,
+    Align, Color32, CornerRadius, FontId, Id, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder,
+    pos2, vec2,
 };
 
 use super::cull::{self, AnnotationStore, Filter};
@@ -34,7 +34,7 @@ impl Viewer {
         );
         lui.spacing_mut().item_spacing.x = 4.0;
         if lui
-            .add(egui::Button::new(RichText::new("⏴ Back").color(TEXT)).frame_when_inactive(false))
+            .add(egui::Button::new(RichText::new("Back").color(TEXT)).frame_when_inactive(false))
             .on_hover_text("Back to the browser (Esc)")
             .clicked()
         {
@@ -355,16 +355,10 @@ impl Viewer {
                             );
                         }
                     } else if self.loader.error((item, Level::Small)).is_some() {
-                        let icon = if super::decode::is_video(self.path(item)) {
-                            "🎞"
-                        } else {
-                            "⚠"
-                        };
-                        pt.text(
+                        style::paint_strip_error_icon(
+                            pt,
                             area.center(),
-                            Align2::CENTER_CENTER,
-                            icon,
-                            FontId::proportional(16.0),
+                            super::decode::is_video(self.path(item)),
                             FAINT,
                         );
                     }

@@ -14,7 +14,9 @@ use forge_core::{FileEntry, listing::SortKey};
 
 use crate::commands::Cmd;
 use crate::folder_sizes::FolderSize;
+use crate::icons::{self, Icon};
 use crate::pane::{LoadState, Pane};
+use crate::settings::ViewMode;
 use crate::theme;
 use crate::viewer::cull::format_count;
 
@@ -128,6 +130,7 @@ pub fn plain_kind(name: &str, ext: &str) -> PlainKind {
     }
 }
 
+#[allow(dead_code)]
 pub fn icon_for(e: &FileEntry) -> &'static str {
     match e.kind {
         EntryKind::Dir => "🗀",
@@ -151,6 +154,7 @@ pub fn icon_for(e: &FileEntry) -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 pub fn icon_color(e: &FileEntry) -> Color32 {
     match e.kind {
         EntryKind::Dir => Color32::from_rgb(232, 186, 80),
@@ -175,6 +179,7 @@ pub fn icon_color(e: &FileEntry) -> Color32 {
 }
 
 /// [`icon_color`] of plain files; the grid tints it towards the accent.
+#[allow(dead_code)]
 const NEUTRAL_ICON: Color32 = Color32::from_gray(150);
 
 pub fn format_time(t: Option<SystemTime>) -> String {
@@ -1070,11 +1075,20 @@ fn handle_focused_view_keys(
                     pane.move_cursor(-1, modifiers.shift, modifiers.command)
                 }
                 // Details view: Right/Left open and close folders in place.
+                // Columns view: Right descends into folder, Left steps to parent column.
                 egui::Key::ArrowRight if !modifiers.shift && !modifiers.command => {
-                    pane.tree_right();
+                    if pane.view == ViewMode::Columns {
+                        pane.columns_right();
+                    } else {
+                        pane.tree_right();
+                    }
                 }
                 egui::Key::ArrowLeft if !modifiers.shift && !modifiers.command => {
-                    pane.tree_left();
+                    if pane.view == ViewMode::Columns {
+                        pane.columns_left();
+                    } else {
+                        pane.tree_left();
+                    }
                 }
                 egui::Key::PageDown => pane.move_cursor(20, modifiers.shift, modifiers.command),
                 egui::Key::PageUp => pane.move_cursor(-20, modifiers.shift, modifiers.command),
@@ -1213,6 +1227,89 @@ fn truncated_name_galley(
     (painter.layout_no_wrap(text, font, color), true)
 }
 
+pub(crate) fn handle_columns_keys(
+    ui: &Ui,
+    pane: &mut Pane,
+    view_id: egui::Id,
+    out: &mut Vec<ViewEvent>,
+) {
+    handle_focused_view_keys(ui, pane, view_id, 1, out);
+}
+
+pub(crate) fn truncated_galley(
+    painter: &egui::Painter,
+    name: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> (std::sync::Arc<egui::Galley>, bool) {
+    truncated_name_galley(painter, name, font, color, max_width)
+}
+
+pub(crate) fn handle_drop_into(
+    resp: &egui::Response,
+    target_dir: &Path,
+    out: &mut Vec<ViewEvent>,
+) -> bool {
+    handle_drop(resp, target_dir, out)
+}
+
+pub(crate) fn sync_row_accessibility(
+    ui: &Ui,
+    id: egui::Id,
+    response: &egui::Response,
+    entry: &FileEntry,
+    thumbs: &dyn ThumbProvider,
+    selected: bool,
+    should_follow_cursor: bool,
+) {
+    let annotation = thumbs.annotation(&entry.path);
+    let description =
+        entry_accessibility_description(entry, annotation, known_folder_total(entry, thumbs));
+    register_accessible_node(
+        response,
+        egui::accesskit::Role::ListItem,
+        &entry.name,
+        Some(&description),
+        Some(selected),
+    );
+    let focused_id = ui.memory(|memory| memory.focused());
+    let cursor_owner = ui
+        .ctx()
+        .data(|data| data.get_temp::<egui::Id>(id.with("cursor-accessible-focus")));
+    if should_follow_cursor && (focused_id.is_none() || focused_id == cursor_owner) {
+        response.request_focus();
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(id.with("accessible-focus"), response.id);
+            data.insert_temp(id.with("cursor-accessible-focus"), response.id);
+        });
+    }
+    remember_accessible_focus(ui, id, response);
+    remember_cursor_accessible_focus(ui, id, response);
+}
+
+pub(crate) fn wire_row_interactions(
+    response: &egui::Response,
+    pane: &mut Pane,
+    vis: usize,
+    entry: &FileEntry,
+    out: &mut Vec<ViewEvent>,
+) {
+    begin_drag(response, pane, entry);
+    row_click(response, pane, vis, out);
+    let menu = menu_ctx(pane, Some(entry));
+    response.context_menu(|ui| menu_items(ui, CONTEXT_FILE, &menu, out));
+}
+
+pub(crate) fn handle_background_interactions(
+    ui: &Ui,
+    bg: &egui::Response,
+    pane: &mut Pane,
+    out: &mut Vec<ViewEvent>,
+) {
+    background_interactions(ui, bg, pane, out);
+}
+
 pub fn details(
     ui: &mut Ui,
     pane: &mut Pane,
@@ -1225,7 +1322,7 @@ pub fn details(
         .spacing()
         .interact_size
         .y
-        .max(ui.text_style_height(&egui::TextStyle::Body) + 8.0);
+        .max(28.0);
     let width = ui.available_width();
     let widths_key = id.with("details-column-widths");
     let mut widths = ui
@@ -1256,42 +1353,67 @@ pub fn details(
     let header_width = width.max(columns.iter().map(|column| column.width).sum());
     let (header_rect, _) = ui.allocate_exact_size(vec2(header_width, row_h), Sense::hover());
     let header_painter = ui.painter_at(header_rect);
-    header_painter.rect_filled(header_rect, 6.0, theme::palette(ui.ctx()).header);
+    let palette = theme::palette(ui.ctx());
+    header_painter.rect_filled(header_rect, 6.0, palette.header);
+    header_painter.hline(
+        header_rect.x_range(),
+        header_rect.bottom() - 0.5,
+        Stroke::new(1.0, palette.card_border),
+    );
     let mut x = header_rect.left();
     for (index, column) in columns.iter().enumerate() {
         let rect = Rect::from_min_size(pos2(x, header_rect.top()), vec2(column.width, row_h));
         let response = ui.interact(rect, id.with(("hdr", index)), Sense::click());
         remember_accessible_focus(ui, id, &response);
         if response.hovered() {
-            header_painter.rect_filled(rect, 6.0, theme::palette(ui.ctx()).hover);
+            header_painter.rect_filled(rect, 6.0, palette.hover);
         }
         let sorted = column.sort.is_some_and(|key| pane.sort.key == key);
-        let arrow = if sorted {
-            if pane.sort.descending {
-                " \u{2193}"
-            } else {
-                " \u{2191}"
+        let right_aligned = matches!(column.label, "Size" | "Rating" | "Compressed" | "Ratio");
+        let label_color = if sorted { palette.text } else { palette.text_muted };
+        let galley = header_painter.layout_no_wrap(
+            column.label.to_owned(),
+            FontId::proportional(12.0),
+            label_color,
+        );
+        let text_y = rect.center().y - galley.size().y / 2.0;
+        if right_aligned {
+            let text_right = rect.right() - 10.0;
+            let text_left = text_right - galley.size().x;
+            header_painter.galley(pos2(text_left, text_y), galley, label_color);
+            if sorted {
+                let icon = if pane.sort.descending {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronUp
+                };
+                icons::paint(
+                    &header_painter,
+                    pos2(text_left - 8.0, rect.center().y),
+                    8.5,
+                    icon,
+                    palette.accent,
+                );
             }
         } else {
-            ""
-        };
-        let right_aligned = matches!(column.label, "Size" | "Rating" | "Compressed" | "Ratio");
-        let text_x = if right_aligned {
-            rect.right() - 10.0
-        } else {
-            rect.left() + 8.0
-        };
-        header_painter.text(
-            pos2(text_x, rect.center().y),
-            if right_aligned {
-                Align2::RIGHT_CENTER
-            } else {
-                Align2::LEFT_CENTER
-            },
-            format!("{}{arrow}", column.label),
-            FontId::proportional(12.0),
-            theme::muted(ui),
-        );
+            let text_left = rect.left() + 8.0;
+            let text_w = galley.size().x;
+            header_painter.galley(pos2(text_left, text_y), galley, label_color);
+            if sorted {
+                let icon = if pane.sort.descending {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronUp
+                };
+                icons::paint(
+                    &header_painter,
+                    pos2(text_left + text_w + 10.0, rect.center().y),
+                    8.5,
+                    icon,
+                    palette.accent,
+                );
+            }
+        }
         response
             .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, column.label));
         response.ctx.accesskit_node_builder(response.id, |node| {
@@ -1555,12 +1677,12 @@ pub fn details(
                 );
             }
             if focused && pane.cursor == Some(vis) {
-                painter.rect_stroke(
-                    pill,
-                    6.0,
-                    Stroke::new(2.0, theme::focus_ring(ui.ctx())),
-                    egui::StrokeKind::Inside,
-                );
+                let ring = if selected {
+                    Stroke::new(1.0, theme::focus_ring(ui.ctx()).gamma_multiply(0.75))
+                } else {
+                    Stroke::new(1.5, theme::focus_ring(ui.ctx()))
+                };
+                painter.rect_stroke(pill, 6.0, ring, egui::StrokeKind::Inside);
             }
             let git = thumbs.git_badge(&entry.path, entry.kind == EntryKind::Dir);
             let text_color = if selected {
@@ -1572,6 +1694,7 @@ pub fn details(
             };
             let font = FontId::proportional(13.0);
             let small = FontId::proportional(12.0);
+            let mono_small = FontId::monospace(11.5);
             let cy = rect.center().y;
             let mut col_x = rect.left();
             let name_column = columns[0];
@@ -1584,31 +1707,44 @@ pub fn details(
                 vec2(TREE_INDENT, row_h),
             );
             if expandable {
-                let arrow = if !expanded {
-                    "\u{23F5}"
-                } else if pane.is_child_loading(&entry.path) {
-                    "\u{2026}"
-                } else {
-                    "\u{23F7}"
-                };
                 let hovered = response.hover_pos().is_some_and(|p| arrow_rect.contains(p));
                 let color = if selected || hovered {
                     text_color
                 } else {
                     ui.visuals().weak_text_color()
                 };
-                painter.text(arrow_rect.center(), Align2::CENTER_CENTER, arrow, small.clone(), color);
+                if expanded && pane.is_child_loading(&entry.path) {
+                    painter.text(
+                        arrow_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "\u{2026}",
+                        small.clone(),
+                        color,
+                    );
+                } else {
+                    let icon = if expanded {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    };
+                    icons::paint(&painter, arrow_rect.center(), 9.0, icon, color);
+                }
                 crate::testhook::note_arrow_rect(ui, &entry.path, arrow_rect.intersect(rect));
             }
             let tree_left = col_x + 4.0 + indent + TREE_INDENT - 8.0;
-            painter.text(
-                pos2(tree_left + 8.0, cy),
-                Align2::LEFT_CENTER,
-                icon_for(entry),
-                font.clone(),
-                icon_color(entry),
+            let icon_col = if selected {
+                text_color
+            } else {
+                icons::color_for_entry(ui.ctx(), entry)
+            };
+            icons::paint(
+                &painter,
+                pos2(tree_left + 16.0, cy),
+                15.0,
+                icons::for_entry(entry),
+                icon_col,
             );
-            let mut name_left = tree_left + 30.0;
+            let mut name_left = tree_left + 32.0;
             if let Some(label_color) = annotation
                 .and_then(|value| value.label)
                 .and_then(|index| theme::LABEL_COLORS.get(index as usize))
@@ -1625,24 +1761,12 @@ pub fn details(
                 name_left += 16.0;
             }
             if annotation.is_some_and(|value| value.has_note) {
-                painter.text(
-                    pos2(name_left + 5.0, cy),
-                    Align2::CENTER_CENTER,
-                    NOTE_GLYPH,
-                    FontId::proportional(11.0),
-                    text_color,
-                );
-                name_left += 14.0;
+                icons::paint(&painter, pos2(name_left + 6.0, cy), 12.0, Icon::Note, text_color);
+                name_left += 16.0;
             }
             if node.is_some_and(|n| n.encrypted) {
-                painter.text(
-                    pos2(name_left + 6.0, cy),
-                    Align2::CENTER_CENTER,
-                    LOCK_GLYPH,
-                    FontId::proportional(11.0),
-                    text_color,
-                );
-                name_left += 15.0;
+                icons::paint(&painter, pos2(name_left + 6.0, cy), 12.0, Icon::Lock, text_color);
+                name_left += 16.0;
             }
             let mut name_width = (name_column.width - (name_left - col_x) - 10.0).max(0.0);
             if let Some(badge) = git.filter(|_| name_width > 40.0) {
@@ -1742,10 +1866,10 @@ pub fn details(
                             vec2((column.width - 8.0).max(0.0), row_h),
                         ))
                         .text(
-                            pos2(col_x + column.width - 9.0, cy),
+                            pos2(col_x + column.width - 10.0, cy),
                             Align2::RIGHT_CENTER,
                             text,
-                            small.clone(),
+                            mono_small.clone(),
                             size_color,
                         );
                     // The breakdown is built only when the pointer is on the cell.
@@ -1761,17 +1885,29 @@ pub fn details(
                             });
                     }
                 } else {
+                    let cell_font = if matches!(column.label, "Date modified" | "Date created") {
+                        mono_small.clone()
+                    } else {
+                        small.clone()
+                    };
+                    let cell_color = if selected {
+                        text_color
+                    } else if matches!(column.label, "Type" | "Date modified" | "Date created") {
+                        theme::muted(ui)
+                    } else {
+                        text_color
+                    };
                     painter
                         .with_clip_rect(Rect::from_min_size(
                             pos2(col_x + 4.0, rect.top()),
                             vec2((column.width - 8.0).max(0.0), row_h),
                         ))
                         .text(
-                            pos2(col_x + 6.0, cy),
+                            pos2(col_x + 8.0, cy),
                             Align2::LEFT_CENTER,
                             text,
-                            small.clone(),
-                            text_color,
+                            cell_font,
+                            cell_color,
                         );
                 }
                 col_x += column.width;
@@ -2175,9 +2311,34 @@ pub fn grid(
     let groupable: &[FileEntry] = if pane.in_archive() { &[] } else { &pane.entries };
     pane.similar.tick(groupable, !pane.is_loading(), ui.ctx());
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let palette = theme::palette(ui.ctx());
+        let active = pane.similar.enabled();
         let response = ui
-            .selectable_label(pane.similar.enabled(), "Group bursts & similar")
-            .on_hover_text("Group images within 2 seconds or with a dHash distance of 6 or less.");
+            .add(
+                egui::Button::new(
+                    egui::RichText::new("Group bursts & similar")
+                        .small()
+                        .color(if active {
+                            palette.accent_soft_text
+                        } else {
+                            palette.text_muted
+                        }),
+                )
+                .fill(if active {
+                    palette.accent_soft
+                } else {
+                    Color32::TRANSPARENT
+                })
+                .stroke(if active {
+                    Stroke::new(1.0, palette.accent.gamma_multiply(0.45))
+                } else {
+                    Stroke::new(1.0, palette.card_border)
+                })
+                .corner_radius(egui::CornerRadius::same(6))
+                .min_size(vec2(0.0, 24.0)),
+            )
+            .on_hover_text("Group images within 2 seconds or with a dHash distance of 6 or less");
         crate::testhook::note_control_rect(ui, "group-similar", response.rect);
         if response.clicked() {
             pane.similar.toggle();
@@ -2188,9 +2349,15 @@ pub fn grid(
                 crate::similar::Phase::CaptureTimes => "Reading capture times",
                 crate::similar::Phase::Hashes => "Comparing thumbnails",
             };
-            ui.label(format!("{phase} {done}/{total}"));
+            ui.label(
+                egui::RichText::new(format!("{phase} {done}/{total}"))
+                    .small()
+                    .monospace()
+                    .color(palette.text_muted),
+            );
         }
     });
+    ui.add_space(4.0);
     let grid_items = cached_grid_items(ui, id, pane);
     let pad = 8.0;
     let label_h = 34.0;
@@ -2313,30 +2480,20 @@ pub fn grid(
                         .unwrap_or_else(|| pane.is_selected(&entry));
                     let p = ui.painter_at(rect);
                     let inner = rect.shrink(4.0);
-                    // Hovered and selected tiles lift onto a small card (shadows only here,
-                    // never on every tile); selection is accent-tinted with an accent edge.
+                    // Clean card-less tiles: quiet hover tint and crisp accent selection ring.
                     let palette = theme::palette(ui.ctx());
-                    if selected || resp.hovered() || drop_hover {
-                        let lift = egui::Shadow {
-                            offset: [0, 2],
-                            blur: 8,
-                            spread: 0,
-                            color: Color32::from_black_alpha(if palette.dark { 80 } else { 20 }),
-                        };
-                        p.add(lift.as_shape(inner, egui::CornerRadius::same(8)));
-                    }
                     if selected {
                         p.rect(
                             inner,
-                            8.0,
+                            10.0,
                             palette.accent_soft,
-                            Stroke::new(2.0, palette.accent),
+                            Stroke::new(1.5, palette.accent),
                             egui::StrokeKind::Inside,
                         );
                     } else if resp.hovered() || drop_hover {
                         p.rect(
                             inner,
-                            8.0,
+                            10.0,
                             palette.hover,
                             Stroke::new(1.0, palette.card_border),
                             egui::StrokeKind::Inside,
@@ -2347,10 +2504,15 @@ pub fn grid(
                             pane.cursor.is_some_and(|cursor| members.contains(&cursor))
                         });
                     if focused && cursor_here {
+                        let ring = if selected {
+                            Stroke::new(1.0, theme::focus_ring(ui.ctx()).gamma_multiply(0.7))
+                        } else {
+                            Stroke::new(1.5, theme::focus_ring(ui.ctx()))
+                        };
                         p.rect_stroke(
-                            inner.expand(2.5),
-                            10.0,
-                            Stroke::new(1.5, theme::focus_ring(ui.ctx())),
+                            inner.expand(1.5),
+                            11.0,
+                            ring,
                             egui::StrokeKind::Inside,
                         );
                     }
@@ -2397,15 +2559,13 @@ pub fn grid(
                         }
                     }
                     if !drew {
-                        p.text(
+                        let icon_size = (thumb_size * 0.42).clamp(24.0, 72.0);
+                        icons::paint(
+                            &p,
                             img_rect.center(),
-                            Align2::CENTER_CENTER,
-                            icon_for(&entry),
-                            FontId::proportional((thumb_size * 0.45).clamp(16.0, 96.0)),
-                            match icon_color(&entry) {
-                                c if c == NEUTRAL_ICON => theme::neutral_icon(ui.ctx()),
-                                c => c,
-                            },
+                            icon_size,
+                            icons::for_entry(&entry),
+                            icons::color_for_entry(ui.ctx(), &entry),
                         );
                     }
                     let annotation = thumbs.annotation(&entry.path);
@@ -2667,8 +2827,6 @@ pub fn draw_cloud_badge(p: &egui::Painter, c: egui::Pos2, s: f32, color: Color32
 /// Marks a file that has a note. U+270E is in Segoe UI Symbol, which `fonts::install` loads as a
 /// fallback (the same font as the pick and reject marks).
 const NOTE_GLYPH: &str = "✎";
-/// Marks an encrypted entry inside an archive.
-const LOCK_GLYPH: &str = "\u{1F512}";
 
 pub fn draw_annotation(p: &egui::Painter, img_rect: Rect, a: Annotation) {
     if a.rating > 0 {
