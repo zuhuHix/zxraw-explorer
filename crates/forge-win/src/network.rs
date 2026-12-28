@@ -65,7 +65,9 @@ impl RemoteUri {
             out.push('@');
         }
         if self.scheme == RemoteScheme::Mtp
-            || (self.host.starts_with('[') && self.host.ends_with(']'))
+            || (self.host.starts_with('[')
+                && self.host.ends_with(']')
+                && self.host.contains(':'))
         {
             out.push_str(&self.host);
         } else {
@@ -316,19 +318,33 @@ pub fn parse_remote_uri(input: &str) -> std::result::Result<RemoteUri, String> {
         let Some((ipv6, tail)) = after_open.split_once(']') else {
             return Err("Unclosed '[' in IPv6 address.".into());
         };
-        if ipv6.is_empty()
-            || ipv6
+        let (addr, zone) = match ipv6.split_once('%') {
+            Some((a, rest)) => {
+                let Some(z) = rest.strip_prefix("25") else {
+                    return Err(format!(
+                        "Invalid zone escape in IPv6 address \"[{ipv6}]\" (use %25<zone>)."
+                    ));
+                };
+                if z.is_empty()
+                    || !z
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~'))
+                {
+                    return Err(format!("Invalid zone ID in IPv6 address \"[{ipv6}]\"."));
+                }
+                (a, Some(z))
+            }
+            None => (ipv6, None),
+        };
+        if addr.is_empty()
+            || !addr.contains(':')
+            || !addr
                 .chars()
-                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\'))
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'))
         {
             return Err(format!("Invalid IPv6 address \"[{ipv6}]\"."));
         }
-        // Only allow `%25` (RFC 6874 zone separator) when `%` appears in bracketed IPv6.
-        if let Some((_, after_pct)) = ipv6.split_once('%') {
-            if !after_pct.starts_with("25") || after_pct.len() <= 2 || after_pct[2..].contains('%') {
-                return Err(format!("Invalid zone escape in IPv6 address \"[{ipv6}]\"."));
-            }
-        }
+        let _ = zone;
         let port = if tail.is_empty() {
             None
         } else if let Some(p) = tail.strip_prefix(':') {
@@ -369,7 +385,9 @@ pub fn parse_remote_uri(input: &str) -> std::result::Result<RemoteUri, String> {
         if decoded_host.is_empty()
             || decoded_host.starts_with('-')
             || decoded_host.chars().any(|c| {
-                c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '?' | '#')
+                c.is_control()
+                    || c.is_whitespace()
+                    || matches!(c, '/' | '\\' | ':' | '?' | '#' | '%' | '[' | ']' | '@')
             })
         {
             return Err(format!("Invalid host \"{raw_host}\"."));
@@ -1020,7 +1038,17 @@ pub(crate) mod linux {
                             };
                             if n > 0 {
                                 output.push_str(&String::from_utf8_lossy(&buf[..n as usize]));
+                            } else if n == 0 {
+                                break;
                             } else {
+                                let kind = std::io::Error::last_os_error().kind();
+                                if matches!(
+                                    kind,
+                                    std::io::ErrorKind::Interrupted
+                                        | std::io::ErrorKind::WouldBlock
+                                ) {
+                                    continue;
+                                }
                                 break;
                             }
                         }
@@ -1538,6 +1566,12 @@ mod tests {
             "sftp://bad%20host/path",
             "sftp://bad%ZZhost/path",
             "sftp://[fe80::1%eth0]/path",
+            "sftp://[%25eth0]/path",
+            "sftp://[not-ipv6]/path",
+            "sftp://[fe80::1%25]/path",
+            "sftp://%5B127.0.0.1%250A%5D/path",
+            "sftp://%5B127.0.0.1%252Fetc%5D/path",
+            "sftp://%5Buser%40host%5D/path",
             "sftp://host/a/../b",
             "sftp://host/%2e%2e/etc",
             "smb://nas/share/a\nb",
