@@ -1756,7 +1756,7 @@ fn rename_noreplace_strict(from: &Path, to: &Path, is_dir: bool) -> io::Result<(
                 if unsafe { libc::linkat(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), 0) }
                     == 0
                 {
-                    let _ = fs::remove_file(from);
+                    fs::remove_file(from)?;
                     return Ok(());
                 }
                 let le = io::Error::last_os_error();
@@ -1898,7 +1898,12 @@ pub(super) fn empty_trash_in(
             report.failed.push((entry.trashed_path.clone(), why));
         }
     }
-    // Remove only orphan `.trashinfo` files whose matching payload in `files/` is confirmed gone.
+    // Remove only stale orphan `.trashinfo` files whose matching payload in `files/` is
+    // confirmed gone AND whose mtime is older than the 60 s grace window, so a concurrent
+    // freedesktop trasher that just reserved `info/<name>.trashinfo` before moving
+    // `files/<name>` is never stripped of its metadata.
+    const ORPHAN_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+    let now = std::time::SystemTime::now();
     for (trash_dir, _) in trashes {
         let info_dir = trash_dir.join("info");
         let files_dir = trash_dir.join("files");
@@ -1911,10 +1916,19 @@ pub(super) fn empty_trash_in(
                 if stem.is_empty() {
                     continue;
                 }
+                let info_path = ent.path();
+                let is_stale = fs::symlink_metadata(&info_path)
+                    .and_then(|md| md.modified())
+                    .ok()
+                    .and_then(|mtime| now.duration_since(mtime).ok())
+                    .is_some_and(|age| age >= ORPHAN_GRACE);
+                if !is_stale {
+                    continue;
+                }
                 let payload = files_dir.join(OsString::from_vec(stem.to_vec()));
                 if matches!(fs::symlink_metadata(&payload), Err(e) if e.kind() == io::ErrorKind::NotFound)
                 {
-                    let _ = fs::remove_file(ent.path());
+                    let _ = fs::remove_file(&info_path);
                 }
             }
         }
@@ -3125,9 +3139,28 @@ mod tests {
         fs::write(&keep_payload, b"keep-me").unwrap();
         fs::write(&keep_info, b"incomplete").unwrap();
 
-        // Also plant an orphan .trashinfo whose payload is gone.
-        let orphan_info = fx.trash().join("info/orphan.txt.trashinfo");
-        fs::write(&orphan_info, b"[Trash Info]\nPath=/tmp/orphan\n").unwrap();
+        // Plant a freshly reserved orphan `.trashinfo` (< 60 s old) — must be preserved so a
+        // concurrent trasher reserving its name before moving into `files/` is not raced.
+        let fresh_orphan = fx.trash().join("info/fresh-orphan.txt.trashinfo");
+        fs::write(&fresh_orphan, b"[Trash Info]\nPath=/tmp/fresh\n").unwrap();
+
+        // Plant a stale orphan `.trashinfo` (> 60 s old) whose payload is gone — should be cleaned.
+        let stale_orphan = fx.trash().join("info/stale-orphan.txt.trashinfo");
+        fs::write(&stale_orphan, b"[Trash Info]\nPath=/tmp/stale\n").unwrap();
+        let old_ts = libc::timespec {
+            tv_sec: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                .saturating_sub(120) as libc::time_t,
+            tv_nsec: 0,
+        };
+        let c_stale = cstring(stale_orphan.as_os_str().as_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path and 2-element timespec array.
+        assert_eq!(
+            unsafe { libc::utimensat(libc::AT_FDCWD, c_stale.as_ptr(), [old_ts, old_ts].as_ptr(), 0) },
+            0
+        );
 
         let trashes = vec![(fx.trash(), None)];
         let emptied = empty_trash_in(&trashes, Some(fx.root()));
@@ -3136,8 +3169,10 @@ mod tests {
         // Concurrent payload and its info file must NOT be wiped.
         assert!(keep_payload.exists());
         assert!(keep_info.exists());
-        // Orphan info whose payload is absent IS cleaned up.
-        assert!(!orphan_info.exists());
+        // Fresh reservation inside the 60 s grace window must NOT be wiped.
+        assert!(fresh_orphan.exists());
+        // Stale orphan older than 60 s IS cleaned up.
+        assert!(!stale_orphan.exists());
         // directorysizes entry for dir1 was pruned cleanly.
         let sizes = fs::read_to_string(fx.trash().join("directorysizes")).unwrap_or_default();
         assert!(!sizes.contains("dir1"), "{sizes}");

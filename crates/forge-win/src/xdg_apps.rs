@@ -113,7 +113,8 @@ impl XdgDirs {
     }
 
     /// The installed desktop file for `id`, if any. A `Hidden=true` entry counts as removed.
-    /// `vendor-app.desktop` may also be `vendor/app.desktop`.
+    /// `vendor-app.desktop` may also be `vendor/app.desktop`, including nested hyphenated
+    /// subdirectories (`org/my-app/foo.desktop` for `org-my-app-foo.desktop`).
     pub fn find_desktop_file(&self, id: &str) -> Option<PathBuf> {
         if !is_desktop_id(id) {
             return None;
@@ -129,19 +130,47 @@ impl XdgDirs {
             }
         }
         for dir in self.application_dirs() {
-            for name in &names {
-                let path = dir.join(name);
-                if path.is_file() {
-                    let hidden = fs::read_to_string(&path).is_ok_and(|text| {
-                        entry_value(&text, "Hidden").is_some_and(|v| v.trim() == "true")
-                    });
-                    // The first match shadows the rest, so a hidden one hides the id.
-                    return (!hidden).then_some(path);
-                }
+            let found = names
+                .iter()
+                .map(|name| dir.join(name))
+                .find(|p| p.is_file())
+                .or_else(|| find_nested_desktop_file(&dir, id, 0));
+            if let Some(path) = found {
+                let hidden = fs::read_to_string(&path).is_ok_and(|text| {
+                    entry_value(&text, "Hidden").is_some_and(|v| v.trim() == "true")
+                });
+                // The first match shadows the rest, so a hidden one hides the id.
+                return (!hidden).then_some(path);
             }
         }
         None
     }
+}
+
+/// Bounded recursive lookup for nested or hyphenated subdirectory desktop IDs
+/// (e.g. `org/my-app/foo.desktop` matching `org-my-app-foo.desktop`).
+fn find_nested_desktop_file(dir: &Path, remaining_id: &str, depth: usize) -> Option<PathBuf> {
+    if depth > 4 {
+        return None;
+    }
+    let direct = dir.join(remaining_id);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    for (i, _) in remaining_id.match_indices('-') {
+        let sub = &remaining_id[..i];
+        let rest = &remaining_id[i + 1..];
+        if sub.is_empty() || rest.is_empty() {
+            continue;
+        }
+        let sub_dir = dir.join(sub);
+        if fs::symlink_metadata(&sub_dir).is_ok_and(|md| md.is_dir())
+            && let Some(found) = find_nested_desktop_file(&sub_dir, rest, depth + 1)
+        {
+            return Some(found);
+        }
+    }
+    None
 }
 
 /// The `XDG_CURRENT_DESKTOP` entries that are safe in a file name, lowercased. Others
@@ -548,7 +577,8 @@ pub fn mime_type_for_path(path: &Path) -> String {
 
 /// Recursively collects `(desktop_id, path)` entries under `root`, mapping subdirectories per
 /// the Desktop Entry spec (`sub/app.desktop` -> `sub-app.desktop`). Never follows directory
-/// symlinks and caps recursion depth.
+/// symlinks, caps recursion depth, and visits files before subdirectories in sorted order so
+/// root-level IDs deterministically take precedence over colliding subdir paths.
 fn collect_desktop_entries(
     dir: &Path,
     prefix: &str,
@@ -561,6 +591,8 @@ fn collect_desktop_entries(
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
     for ent in rd.flatten() {
         let path = ent.path();
         let Ok(md) = fs::symlink_metadata(&path) else {
@@ -568,18 +600,26 @@ fn collect_desktop_entries(
         };
         let name = ent.file_name().to_string_lossy().into_owned();
         if md.is_dir() {
-            let next_prefix = if prefix.is_empty() {
-                format!("{name}-")
-            } else {
-                format!("{prefix}{name}-")
-            };
-            collect_desktop_entries(&path, &next_prefix, depth + 1, out);
+            subdirs.push((name, path));
         } else if path.is_file() {
-            let id = format!("{prefix}{name}");
-            if is_desktop_id(&id) {
-                out.push((id, path));
-            }
+            files.push((name, path));
         }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, path) in files {
+        let id = format!("{prefix}{name}");
+        if is_desktop_id(&id) {
+            out.push((id, path));
+        }
+    }
+    for (name, path) in subdirs {
+        let next_prefix = if prefix.is_empty() {
+            format!("{name}-")
+        } else {
+            format!("{prefix}{name}-")
+        };
+        collect_desktop_entries(&path, &next_prefix, depth + 1, out);
     }
 }
 
@@ -883,6 +923,32 @@ pub fn launch_desktop_app(app: &DesktopApp, target: &Path) -> Result<()> {
         gio.current_dir(dir);
     }
     if let Ok(mut child) = gio.spawn() {
+        // Immediately drain stderr on a background thread (keeping only the first 4 KiB) so a
+        // launched GUI app that inherits stderr can never block on a full pipe or get SIGPIPE.
+        let (err_tx, err_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = std::thread::Builder::new()
+                .name("forge-gio-stderr".into())
+                .spawn(move || {
+                    let mut kept = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        match stderr.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if kept.len() < 4096 {
+                                    let room = 4096 - kept.len();
+                                    kept.extend_from_slice(&chunk[..n.min(room)]);
+                                }
+                            }
+                        }
+                    }
+                    let _ = err_tx.send(kept);
+                });
+        } else {
+            let _ = err_tx.send(Vec::new());
+        }
+
         let deadline = Instant::now() + Duration::from_millis(150);
         let mut quick_exit = None;
         while Instant::now() < deadline {
@@ -898,10 +964,9 @@ pub fn launch_desktop_app(app: &DesktopApp, target: &Path) -> Result<()> {
         match quick_exit {
             Some(status) if status.success() => return Ok(()),
             Some(status) => {
-                let mut err_buf = Vec::new();
-                if let Some(stderr) = child.stderr.take() {
-                    let _ = stderr.take(4096).read_to_end(&mut err_buf);
-                }
+                let err_buf = err_rx
+                    .recv_timeout(Duration::from_millis(200))
+                    .unwrap_or_default();
                 tracing::debug!(
                     "gio launch exited with {status} ({}); falling back to Exec=",
                     String::from_utf8_lossy(&err_buf).trim()
@@ -2107,6 +2172,16 @@ mod tests {
         // Updating default must update x-cinnamon-mimeapps.list as well as mimeapps.list.
         set_default_app_for_mime(d, "image/jpeg", "gimp.desktop").unwrap();
         assert_eq!(id(d, "image/jpeg").as_deref(), Some("gimp.desktop"));
+
+        // Nested hyphenated subdir lookup (`org/my-suite/viewer.desktop` -> `org-my-suite-viewer.desktop`).
+        write(
+            &apps_dir.join("org/my-suite/viewer.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Suite Viewer\nExec=viewer %f\n",
+        );
+        assert_eq!(
+            d.find_desktop_file("org-my-suite-viewer.desktop"),
+            Some(apps_dir.join("org/my-suite/viewer.desktop"))
+        );
     }
 
     #[test]
