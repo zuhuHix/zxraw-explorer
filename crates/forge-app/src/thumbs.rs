@@ -55,7 +55,9 @@ impl ThumbManager {
         let cfg = ThumbConfig {
             cache_dir: Some(cache_dir),
             memory_budget_bytes: (mem_mb as usize / 2).max(32) * 1024 * 1024,
-            ff_tools: Some(forge_media::FfTools::discover_with(ffmpeg_dir)),
+            // Defer FFmpeg PATH discovery until a video thumbnail is actually requested.
+            ff_tools: None,
+            ffmpeg_dir: ffmpeg_dir.map(Path::to_path_buf),
             ..Default::default()
         };
         Self {
@@ -94,6 +96,7 @@ impl ThumbManager {
             self.generation += 1;
             self.service.cancel_stale(self.generation);
             self.pending.clear();
+            self.ready.clear();
         }
         let mut changed = false;
         while let Ok(r) = self.service.results().try_recv() {
@@ -404,5 +407,15 @@ mod tests {
         assert!(!wants_thumbnail(&entry));
         entry.online_only = false;
         assert!(wants_thumbnail(&entry));
+    }
+
+    #[test]
+    fn thumb_manager_defers_ffmpeg_discovery_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = super::ThumbManager::new(dir.path().join("thumbs"), 64, None);
+        assert!(
+            !mgr.service().ff_tools_initialized(),
+            "ThumbManager::new should defer FFmpeg PATH discovery off the UI startup thread"
+        );
     }
 }

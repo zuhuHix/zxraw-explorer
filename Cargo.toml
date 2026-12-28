@@ -53,6 +53,9 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 
 # media
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp", "gif", "bmp"] }
+fast_image_resize = "6.2"
+zune-core = "0.5"
+zune-jpeg = "0.5"
 kamadak-exif = "0.6"
 
 # archives

@@ -16,20 +16,46 @@ pub(crate) const MAX_READ: u64 = 128 * 1024 * 1024;
 // Random-access source
 // ---------------------------------------------------------------------------
 
-/// A random-access byte source: either an open file or an in-memory buffer.
+/// A random-access byte source: either an open file (with an optional cached head prefix so
+/// repeated small IFD/box reads near offset 0 avoid syscalls) or an in-memory buffer.
 pub(crate) enum Src<'a> {
-    File { file: File, len: u64, path: PathBuf },
+    File {
+        file: File,
+        len: u64,
+        path: PathBuf,
+        prefix: Vec<u8>,
+    },
     Mem(&'a [u8]),
 }
+
+/// Prefix bytes kept in memory when opening a container file so TIFF/CR3 header walks hit RAM.
+const FILE_PREFIX_CACHE: u64 = 64 * 1024;
 
 impl<'a> Src<'a> {
     pub fn open(path: &Path) -> Result<Src<'static>> {
         let file = File::open(path).map_err(|e| MediaError::io(path, e))?;
+        Self::from_file(file, path, Vec::new())
+    }
+
+    /// Wraps an already-opened file and any leading bytes already read from offset 0.
+    pub fn from_file(mut file: File, path: &Path, mut prefix: Vec<u8>) -> Result<Src<'static>> {
         let len = file.metadata().map_err(|e| MediaError::io(path, e))?.len();
+        let target = len.min(FILE_PREFIX_CACHE) as usize;
+        if prefix.len() < target {
+            let need = target - prefix.len();
+            file.seek(SeekFrom::Start(prefix.len() as u64))
+                .map_err(|e| MediaError::io(path, e))?;
+            prefix.reserve(need);
+            (&mut file)
+                .take(need as u64)
+                .read_to_end(&mut prefix)
+                .map_err(|e| MediaError::io(path, e))?;
+        }
         Ok(Src::File {
             file,
             len,
             path: path.to_path_buf(),
+            prefix,
         })
     }
 
@@ -60,7 +86,15 @@ impl<'a> Src<'a> {
         }
         match self {
             Src::Mem(d) => Ok(d[off as usize..end as usize].to_vec()),
-            Src::File { file, path, .. } => {
+            Src::File {
+                file,
+                path,
+                prefix,
+                ..
+            } => {
+                if end <= prefix.len() as u64 {
+                    return Ok(prefix[off as usize..end as usize].to_vec());
+                }
                 let mut buf = vec![0u8; len as usize];
                 file.seek(SeekFrom::Start(off))
                     .map_err(|e| MediaError::io(&*path, e))?;
@@ -81,14 +115,39 @@ impl<'a> Src<'a> {
     }
 }
 
-/// Reads a JPEG's header segments (everything before SOS): 256 KB first, up to 2 MB if the
-/// first SOS is further in (large APP segments such as ICC profiles or extended XMP).
-pub(crate) fn read_jpeg_header_prefix(path: &Path) -> Result<Vec<u8>> {
-    let small = read_prefix(path, 256 * 1024)?;
-    if parse_jpeg_header(&small).is_some() || (small.len() as u64) < 256 * 1024 {
-        return Ok(small);
+/// Reads a JPEG's header segments (everything before SOS) from an already-opened file whose
+/// leading bytes are already in `buf` (positioned at `buf.len()`): reads up to 64 KiB first
+/// (EXIF APP1 max), extending to 256 KiB and 2 MiB only if SOS is further in.
+pub(crate) fn read_jpeg_prefix_from_file(
+    file: &mut File,
+    path: &Path,
+    mut buf: Vec<u8>,
+) -> Result<Vec<u8>> {
+    for cap in [64 * 1024usize, 256 * 1024, 2 * 1024 * 1024] {
+        if buf.len() < cap {
+            let need = (cap - buf.len()) as u64;
+            buf.reserve(need as usize);
+            let before = buf.len();
+            file.take(need)
+                .read_to_end(&mut buf)
+                .map_err(|e| MediaError::io(path, e))?;
+            if buf.len() - before < need as usize {
+                // Reached EOF.
+                return Ok(buf);
+            }
+        }
+        if parse_jpeg_header(&buf).is_some() {
+            return Ok(buf);
+        }
     }
-    read_prefix(path, 2 * 1024 * 1024)
+    Ok(buf)
+}
+
+/// Reads a JPEG's header segments (everything before SOS): 64 KiB first, extending to 256 KiB
+/// or 2 MiB on the same file handle only if SOS is further in (large ICC profiles or XMP).
+pub(crate) fn read_jpeg_header_prefix(path: &Path) -> Result<Vec<u8>> {
+    let mut f = File::open(path).map_err(|e| MediaError::io(path, e))?;
+    read_jpeg_prefix_from_file(&mut f, path, Vec::new())
 }
 
 /// Reads at most `cap` bytes from the start of a file.

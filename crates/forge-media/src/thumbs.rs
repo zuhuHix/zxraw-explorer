@@ -5,22 +5,26 @@
 //! 1. memory LRU (synchronous, only when the caller supplies mtime + size) →
 //! 2. dedupe against in-flight requests →
 //! 3. queued on the `image` or `video` [`WorkerPool`] with the caller's priority →
-//! 4. worker: memory → disk cache → decode → resize → orientation → write disk cache →
-//!    deliver a [`ThumbResult`] on the results channel.
+//! 4. worker: memory → disk cache → decode (with IDCT scaling for JPEG/RAW) → SIMD resize →
+//!    orientation → deliver a [`ThumbResult`] on the results channel → async disk cache write.
 //!
 //! Stale work: every request carries a `generation`. A request with a newer generation
 //! (or [`ThumbnailService::cancel_stale`]) clears queued work, cancels the shared
 //! [`CancelToken`] of the old generation (killing running ffmpeg children) and drops their
 //! results. Cancelled requests produce no result.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::Cursor;
+use std::fs::File;
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use fast_image_resize::images::{Image, ImageRef};
+use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use forge_core::model::{MediaKind, ext_of, media_kind_for_ext};
 use forge_core::netpath::is_network_path;
 use forge_core::netpolicy::NETWORK_THUMB_WORKERS;
@@ -32,7 +36,9 @@ use parking_lot::Mutex;
 use crate::bin_util::{self, parse_jpeg_header};
 use crate::error::{MediaError, Result};
 use crate::image_meta::{self, ImageFormat, detect_format};
+use crate::jpeg_dc;
 use crate::raw_preview::{self, PreviewPick};
+use crate::turbojpeg_dl;
 use crate::video::FfTools;
 
 /// Decoded thumbnail: tightly packed RGBA8, orientation already applied.
@@ -85,7 +91,7 @@ impl Default for DecodeLimits {
 
 #[derive(Debug, Clone)]
 pub struct ThumbConfig {
-    /// Persistent cache directory (created if missing). `None` = memory only.
+    /// Persistent cache directory (created lazily on write). `None` = memory only.
     pub cache_dir: Option<PathBuf>,
     /// Memory LRU budget in bytes.
     pub memory_budget_bytes: usize,
@@ -98,8 +104,11 @@ pub struct ThumbConfig {
     pub limits: DecodeLimits,
     /// JPEG quality for the disk cache.
     pub jpeg_quality: u8,
-    /// FFmpeg tools; `None` = discover on PATH.
+    /// Pre-discovered FFmpeg tools. When `None`, discovery is deferred until the first video
+    /// thumbnail or [`ThumbnailService::ff_tools`] call, checking [`Self::ffmpeg_dir`] then PATH.
     pub ff_tools: Option<FfTools>,
+    /// Optional configured FFmpeg directory used by deferred discovery when `ff_tools` is `None`.
+    pub ffmpeg_dir: Option<PathBuf>,
     /// Frames sampled to choose a representative video frame.
     pub video_samples: usize,
 }
@@ -112,12 +121,13 @@ impl Default for ThumbConfig {
         Self {
             cache_dir: None,
             memory_budget_bytes: 256 * 1024 * 1024,
-            image_threads: (cores / 2).max(1),
+            image_threads: (cores * 3 / 4).clamp(2, 12),
             video_threads: 2,
             queue_capacity: 512,
             limits: DecodeLimits::default(),
             jpeg_quality: 85,
             ff_tools: None,
+            ffmpeg_dir: None,
             video_samples: 5,
         }
     }
@@ -247,10 +257,19 @@ struct GenState {
     token: CancelToken,
 }
 
+enum CacheWriteMsg {
+    Store {
+        key: CacheKey,
+        img: Arc<ThumbImage>,
+    },
+    Flush(Sender<()>),
+}
+
 struct Inner {
     cfg: ThumbConfig,
-    ff: FfTools,
+    ff: OnceLock<FfTools>,
     tx: Sender<ThumbResult>,
+    cache_tx: Mutex<Option<Sender<CacheWriteMsg>>>,
     mem: Mutex<MemCache>,
     inflight: Mutex<HashMap<(PathBuf, u32), u64>>,
     gen_state: Mutex<GenState>,
@@ -299,21 +318,44 @@ fn pool_for(is_video: bool, network: bool) -> Pool {
 pub struct ThumbnailService {
     inner: Arc<Inner>,
     rx: Receiver<ThumbResult>,
-    image_pool: WorkerPool,
+    image_pool: Option<WorkerPool>,
     /// Image and video thumbnails of files on network locations (see `forge_core::netpolicy`).
-    network_pool: WorkerPool,
-    video_pool: WorkerPool,
+    network_pool: Option<WorkerPool>,
+    video_pool: Option<WorkerPool>,
+    cache_writer: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ThumbnailService {
+    fn drop(&mut self) {
+        // Stop worker pools first so no worker enqueues cache writes after we close the writer.
+        self.image_pool.take();
+        self.network_pool.take();
+        self.video_pool.take();
+        self.inner.cache_tx.lock().take();
+        if let Some(writer) = self.cache_writer.take() {
+            let _ = writer.join();
+        }
+    }
 }
 
 impl ThumbnailService {
     pub fn new(cfg: ThumbConfig) -> Self {
         let (tx, rx) = unbounded();
-        if let Some(d) = &cfg.cache_dir
-            && let Err(e) = std::fs::create_dir_all(d)
-        {
-            tracing::warn!("thumbnail cache dir unavailable: {e}");
+        let ff = OnceLock::new();
+        if let Some(tools) = cfg.ff_tools.clone() {
+            let _ = ff.set(tools);
         }
-        let ff = cfg.ff_tools.clone().unwrap_or_else(FfTools::discover);
+        let (cache_tx, cache_writer) = if let Some(dir) = cfg.cache_dir.clone() {
+            let quality = cfg.jpeg_quality;
+            let (ctx, crx) = bounded::<CacheWriteMsg>(512);
+            let handle = std::thread::Builder::new()
+                .name("thumb-cache-writer".into())
+                .spawn(move || cache_writer_loop(dir, quality, crx))
+                .ok();
+            (Some(ctx), handle)
+        } else {
+            (None, None)
+        };
         let image_pool = WorkerPool::new("thumb-image", cfg.image_threads, cfg.queue_capacity);
         let network_pool = WorkerPool::new(
             "thumb-network",
@@ -334,6 +376,7 @@ impl ThumbnailService {
             ff,
             cfg,
             tx,
+            cache_tx: Mutex::new(cache_tx),
             inflight: Mutex::new(HashMap::new()),
             gen_state: Mutex::new(GenState {
                 current: 0,
@@ -348,9 +391,10 @@ impl ThumbnailService {
         Self {
             inner,
             rx,
-            image_pool,
-            network_pool,
-            video_pool,
+            image_pool: Some(image_pool),
+            network_pool: Some(network_pool),
+            video_pool: Some(video_pool),
+            cache_writer,
         }
     }
 
@@ -363,9 +407,11 @@ impl ThumbnailService {
         self.inner.gen_state.lock().current
     }
 
-    /// Makes `generation` current: drops all queued work, cancels running work of older
-    /// generations and forgets their in-flight entries. No-op if not newer.
+    /// Makes `generation` current: drops all queued work, discards unread stale results still
+    /// sitting in the results channel, cancels running work of older generations and forgets
+    /// their in-flight entries. No-op if not newer.
     pub fn cancel_stale(&self, generation: u64) {
+        let mut drained = 0u64;
         {
             let mut g = self.inner.gen_state.lock();
             if generation <= g.current {
@@ -374,11 +420,18 @@ impl ThumbnailService {
             g.current = generation;
             g.token.cancel();
             g.token = CancelToken::new();
+            // No request for `generation` can be submitted until `gen_state` is released, so
+            // every unread result currently in `self.rx` belongs to an older generation.
+            while self.rx.try_recv().is_ok() {
+                drained += 1;
+            }
         }
-        let n = self.image_pool.clear_queue()
-            + self.network_pool.clear_queue()
-            + self.video_pool.clear_queue();
-        self.inner.cancelled.fetch_add(n as u64, Ordering::Relaxed);
+        let n = self.image_pool.as_ref().map_or(0, WorkerPool::clear_queue)
+            + self.network_pool.as_ref().map_or(0, WorkerPool::clear_queue)
+            + self.video_pool.as_ref().map_or(0, WorkerPool::clear_queue);
+        self.inner
+            .cancelled
+            .fetch_add(n as u64 + drained, Ordering::Relaxed);
         self.inner.inflight.lock().retain(|_, g| *g >= generation);
     }
 
@@ -425,9 +478,12 @@ impl ThumbnailService {
         };
         let is_video = media_kind_for_ext(&ext_of(&req.path)) == MediaKind::Video;
         let pool = match pool_for(is_video, is_network_path(&req.path)) {
-            Pool::Network => &self.network_pool,
-            Pool::Video => &self.video_pool,
-            Pool::Image => &self.image_pool,
+            Pool::Network => self.network_pool.as_ref(),
+            Pool::Video => self.video_pool.as_ref(),
+            Pool::Image => self.image_pool.as_ref(),
+        };
+        let Some(pool) = pool else {
+            return RequestStatus::Stale;
         };
         let inner = self.inner.clone();
         let priority = req.priority;
@@ -458,7 +514,9 @@ impl ThumbnailService {
     }
 
     pub fn is_idle(&self) -> bool {
-        self.image_pool.is_idle() && self.network_pool.is_idle() && self.video_pool.is_idle()
+        self.image_pool.as_ref().is_none_or(WorkerPool::is_idle)
+            && self.network_pool.as_ref().is_none_or(WorkerPool::is_idle)
+            && self.video_pool.as_ref().is_none_or(WorkerPool::is_idle)
     }
 
     pub fn clear_memory(&self) {
@@ -468,20 +526,63 @@ impl ThumbnailService {
     }
 
     pub fn ff_tools(&self) -> &FfTools {
-        &self.inner.ff
+        self.inner.ff_tools()
+    }
+
+    /// True if FFmpeg discovery has already run (or pre-configured tools were passed in).
+    pub fn ff_tools_initialized(&self) -> bool {
+        self.inner.ff.get().is_some()
+    }
+
+    /// Waits for queued asynchronous disk-cache writes to finish.
+    pub fn flush_disk_cache(&self) {
+        let tx = self.inner.cache_tx.lock().clone();
+        if let Some(tx) = tx {
+            let (done_tx, done_rx) = bounded(1);
+            if tx.send(CacheWriteMsg::Flush(done_tx)).is_ok() {
+                let _ = done_rx.recv();
+            }
+        }
     }
 
     /// Deletes the oldest cache files until the disk cache is ≤ `max_bytes`.
     /// Returns (files removed, bytes now used).
     pub fn prune_disk_cache(&self, max_bytes: u64) -> std::io::Result<(usize, u64)> {
+        self.flush_disk_cache();
         match &self.inner.cfg.cache_dir {
-            Some(d) => prune_cache_dir(d, max_bytes),
+            Some(d) => {
+                if !d.exists() {
+                    return Ok((0, 0));
+                }
+                prune_cache_dir(d, max_bytes)
+            }
             None => Ok((0, 0)),
         }
     }
 }
 
+fn cache_writer_loop(dir: PathBuf, quality: u8, rx: Receiver<CacheWriteMsg>) {
+    let shards: [AtomicBool; 256] = std::array::from_fn(|_| AtomicBool::new(false));
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            CacheWriteMsg::Store { key, img } => {
+                if let Err(e) = store_cached_with_shards(&dir, &key, &img, quality, Some(&shards)) {
+                    tracing::debug!("thumbnail cache write failed: {e}");
+                }
+            }
+            CacheWriteMsg::Flush(done) => {
+                let _ = done.send(());
+            }
+        }
+    }
+}
+
 impl Inner {
+    fn ff_tools(&self) -> &FfTools {
+        self.ff
+            .get_or_init(|| FfTools::discover_with(self.cfg.ffmpeg_dir.as_deref()))
+    }
+
     fn is_stale(&self, generation: u64) -> bool {
         generation < self.gen_state.lock().current
     }
@@ -494,7 +595,10 @@ impl Inner {
             self.cancelled.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let res = self.produce(&req, size, &token);
+        let (res, to_cache) = match self.produce(&req, size, &token) {
+            Ok((img, cache_entry)) => (Ok(img), cache_entry),
+            Err(e) => (Err(e), None),
+        };
         if matches!(res, Err(MediaError::Cancelled)) || self.is_stale(req.generation) {
             self.cancelled.fetch_add(1, Ordering::Relaxed);
             return;
@@ -509,6 +613,12 @@ impl Inner {
             generation: req.generation,
             image: res,
         });
+        if let Some((key, img)) = to_cache {
+            let tx = self.cache_tx.lock().clone();
+            if let Some(tx) = tx {
+                let _ = tx.send(CacheWriteMsg::Store { key, img });
+            }
+        }
     }
 
     fn produce(
@@ -516,7 +626,7 @@ impl Inner {
         req: &ThumbRequest,
         size: u32,
         token: &CancelToken,
-    ) -> Result<Arc<ThumbImage>> {
+    ) -> Result<(Arc<ThumbImage>, Option<(CacheKey, Arc<ThumbImage>)>)> {
         let (modified, file_size) = match (req.modified, req.file_size) {
             (Some(m), Some(s)) => (Some(m), s),
             _ => {
@@ -527,7 +637,7 @@ impl Inner {
         let key = cache_key(&req.path, file_size, modified, size);
         if let Some(img) = self.mem.lock().get(&key) {
             self.memory_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(img);
+            return Ok((img, None));
         }
         if let Some(dir) = &self.cfg.cache_dir
             && let Some(img) = load_cached(dir, &key)
@@ -535,29 +645,27 @@ impl Inner {
             let img = Arc::new(img);
             self.disk_hits.fetch_add(1, Ordering::Relaxed);
             self.mem.lock().insert(key, img.clone());
-            return Ok(img);
+            return Ok((img, None));
         }
         if !forge_core::cloud::background_read_allowed(&req.path) {
             return Err(MediaError::OnlineOnly);
         }
         token.check()?;
+        let is_video = media_kind_for_ext(&ext_of(&req.path)) == MediaKind::Video;
+        let ff = is_video.then(|| self.ff_tools());
         let img = generate_thumbnail(
             &req.path,
             size,
             &self.cfg.limits,
-            Some(&self.ff),
+            ff,
             self.cfg.video_samples,
             Some(token),
         )?;
         self.generated.fetch_add(1, Ordering::Relaxed);
-        if let Some(dir) = &self.cfg.cache_dir
-            && let Err(e) = store_cached(dir, &key, &img, self.cfg.jpeg_quality)
-        {
-            tracing::debug!("thumbnail cache write failed: {e}");
-        }
         let img = Arc::new(img);
         self.mem.lock().insert(key, img.clone());
-        Ok(img)
+        let to_cache = self.cfg.cache_dir.is_some().then(|| (key, img.clone()));
+        Ok((img, to_cache))
     }
 }
 
@@ -566,7 +674,13 @@ impl Inner {
 // ---------------------------------------------------------------------------
 
 fn hex(k: &CacheKey) -> String {
-    k.iter().map(|b| format!("{b:02x}")).collect()
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(64);
+    for &b in k {
+        s.push(LUT[(b >> 4) as usize] as char);
+        s.push(LUT[(b & 0x0F) as usize] as char);
+    }
+    s
 }
 
 fn cache_paths(dir: &Path, k: &CacheKey) -> (PathBuf, PathBuf) {
@@ -575,39 +689,86 @@ fn cache_paths(dir: &Path, k: &CacheKey) -> (PathBuf, PathBuf) {
     (sub.join(format!("{h}.jpg")), sub.join(format!("{h}.png")))
 }
 
+fn decode_cached_jpeg(bytes: &[u8]) -> Option<ThumbImage> {
+    if let Some(rgba) = turbojpeg_dl::decode_rgba(bytes) {
+        return Some(ThumbImage::from_rgba(rgba));
+    }
+    let opts = zune_core::options::DecoderOptions::new_fast()
+        .jpeg_set_out_colorspace(zune_core::colorspace::ColorSpace::RGBA);
+    let mut dec = zune_jpeg::JpegDecoder::new_with_options(Cursor::new(bytes), opts);
+    if let Ok(rgba) = dec.decode()
+        && let Some(info) = dec.info()
+        && let Some(img) = RgbaImage::from_raw(info.width as u32, info.height as u32, rgba)
+    {
+        return Some(ThumbImage::from_rgba(img));
+    }
+    image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg)
+        .ok()
+        .map(|img| ThumbImage::from_rgba(img.to_rgba8()))
+}
+
 fn load_cached(dir: &Path, k: &CacheKey) -> Option<ThumbImage> {
     let (jpg, png) = cache_paths(dir, k);
-    for (p, fmt) in [
-        (jpg, image::ImageFormat::Jpeg),
-        (png, image::ImageFormat::Png),
-    ] {
-        let Ok(bytes) = std::fs::read(&p) else {
-            continue;
-        };
-        match image::load_from_memory_with_format(&bytes, fmt) {
+    if let Ok(bytes) = std::fs::read(&jpg) {
+        if let Some(img) = decode_cached_jpeg(&bytes) {
+            return Some(img);
+        }
+        // Corrupt cache entry: remove so it is regenerated.
+        let _ = std::fs::remove_file(&jpg);
+    }
+    if let Ok(bytes) = std::fs::read(&png) {
+        match image::load_from_memory_with_format(&bytes, image::ImageFormat::Png) {
             Ok(img) => return Some(ThumbImage::from_rgba(img.to_rgba8())),
             Err(_) => {
-                // Corrupt cache entry: remove so it is regenerated.
-                let _ = std::fs::remove_file(&p);
+                let _ = std::fs::remove_file(&png);
             }
         }
     }
     None
 }
 
+#[cfg(test)]
 fn store_cached(dir: &Path, k: &CacheKey, img: &ThumbImage, quality: u8) -> Result<()> {
+    store_cached_with_shards(dir, k, img, quality, None)
+}
+
+fn store_cached_with_shards(
+    dir: &Path,
+    k: &CacheKey,
+    img: &ThumbImage,
+    quality: u8,
+    shards: Option<&[AtomicBool; 256]>,
+) -> Result<()> {
     let (jpg, png) = cache_paths(dir, k);
-    let parent = jpg.parent().unwrap_or(dir);
-    std::fs::create_dir_all(parent).map_err(|e| MediaError::io(parent, e))?;
+    let parent = jpg.parent().unwrap_or(dir).to_path_buf();
+    let shard_idx = k[0] as usize;
+    let need_mkdir = match shards {
+        Some(flags) => !flags[shard_idx].load(Ordering::Relaxed),
+        None => true,
+    };
+    if need_mkdir {
+        std::fs::create_dir_all(&parent).map_err(|e| MediaError::io(&parent, e))?;
+        if let Some(flags) = shards {
+            flags[shard_idx].store(true, Ordering::Relaxed);
+        }
+    }
     let (px, _) = img.rgba.as_chunks::<4>();
     let opaque = px.iter().all(|p| p[3] == 255);
-    let mut buf = Vec::new();
-    let target = if opaque {
-        let rgb: Vec<u8> = px.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality.clamp(1, 100))
-            .encode(&rgb, img.width, img.height, image::ExtendedColorType::Rgb8)?;
-        jpg
+    let (target, buf) = if opaque {
+        let buf = if let Some(encoded) =
+            turbojpeg_dl::encode_rgba(&img.rgba, img.width, img.height, quality)
+        {
+            encoded
+        } else {
+            let mut buf = Vec::new();
+            let rgb: Vec<u8> = px.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality.clamp(1, 100))
+                .encode(&rgb, img.width, img.height, image::ExtendedColorType::Rgb8)?;
+            buf
+        };
+        (jpg, buf)
     } else {
+        let mut buf = Vec::new();
         let enc = image::codecs::png::PngEncoder::new_with_quality(
             &mut buf,
             image::codecs::png::CompressionType::Fast,
@@ -620,11 +781,19 @@ fn store_cached(dir: &Path, k: &CacheKey, img: &ThumbImage, quality: u8) -> Resu
             img.height,
             image::ExtendedColorType::Rgba8,
         )?;
-        png
+        (png, buf)
     };
     // Write a private temp file, then publish it. Readers only look at `.jpg`/`.png` names,
     // so a temp file left by a crash is never read as a thumbnail.
-    let tmp = write_new_temp(&target, &buf)?;
+    let tmp = match write_new_temp(&target, &buf) {
+        Ok(tmp) => tmp,
+        Err(e) if shards.is_some() => {
+            // Shard dir may have been pruned externally; recreate once and retry.
+            std::fs::create_dir_all(&parent).map_err(|io| MediaError::io(&parent, io))?;
+            write_new_temp(&target, &buf).map_err(|_| e)?
+        }
+        Err(e) => return Err(e),
+    };
     publish_new(&tmp, &target)
 }
 
@@ -716,8 +885,106 @@ pub fn prune_cache_dir(dir: &Path, max_bytes: u64) -> std::io::Result<(usize, u6
 }
 
 // ---------------------------------------------------------------------------
-// Decoding
+// Decoding & SIMD downscaling
 // ---------------------------------------------------------------------------
+
+thread_local! {
+    static SIMD_RESIZER: RefCell<Resizer> = RefCell::new(Resizer::new());
+    /// Reusable decode buffer for unscaled `zune-jpeg` decodes (avoids 72 MB mmap/munmap churn).
+    static ZUNE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+const MAX_ZUNE_SCRATCH: usize = 96 * 1024 * 1024;
+
+fn target_dims(w: u32, h: u32, size: u32) -> (u32, u32) {
+    let long = w.max(h);
+    if long <= size {
+        return (w, h);
+    }
+    let scale = size as f64 / long as f64;
+    let tw = ((w as f64 * scale).round() as u32).clamp(1, size);
+    let th = ((h as f64 * scale).round() as u32).clamp(1, size);
+    (tw, th)
+}
+
+fn resize_opts(use_alpha: bool) -> ResizeOptions {
+    ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
+        .use_alpha(use_alpha)
+}
+
+fn rgb8_to_rgba8(rgb: &[u8], w: u32, h: u32) -> Option<RgbaImage> {
+    let pixels = (w as usize).checked_mul(h as usize)?;
+    if rgb.len() < pixels * 3 {
+        return None;
+    }
+    let mut rgba = vec![255u8; pixels * 4];
+    for (dst, src) in rgba.chunks_exact_mut(4).zip(rgb.chunks_exact(3)) {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+    }
+    RgbaImage::from_raw(w, h, rgba)
+}
+
+fn luma8_to_rgba8(gray: &[u8], w: u32, h: u32) -> Option<RgbaImage> {
+    let pixels = (w as usize).checked_mul(h as usize)?;
+    if gray.len() < pixels {
+        return None;
+    }
+    let mut rgba = vec![255u8; pixels * 4];
+    for (dst, &v) in rgba.chunks_exact_mut(4).zip(gray.iter()) {
+        dst[0] = v;
+        dst[1] = v;
+        dst[2] = v;
+    }
+    RgbaImage::from_raw(w, h, rgba)
+}
+
+fn resize_rgb8_to_rgba(rgb: &[u8], sw: u32, sh: u32, tw: u32, th: u32) -> Option<RgbaImage> {
+    if (sw, sh) == (tw, th) {
+        return rgb8_to_rgba8(rgb, sw, sh);
+    }
+    let src = ImageRef::new(sw, sh, rgb, PixelType::U8x3).ok()?;
+    let mut dst = Image::new(tw, th, PixelType::U8x3);
+    SIMD_RESIZER.with(|r| r.borrow_mut().resize(&src, &mut dst, &resize_opts(false))).ok()?;
+    rgb8_to_rgba8(dst.buffer(), tw, th)
+}
+
+fn resize_luma8_to_rgba(gray: &[u8], sw: u32, sh: u32, tw: u32, th: u32) -> Option<RgbaImage> {
+    if (sw, sh) == (tw, th) {
+        return luma8_to_rgba8(gray, sw, sh);
+    }
+    let src = ImageRef::new(sw, sh, gray, PixelType::U8).ok()?;
+    let mut dst = Image::new(tw, th, PixelType::U8);
+    SIMD_RESIZER.with(|r| r.borrow_mut().resize(&src, &mut dst, &resize_opts(false))).ok()?;
+    luma8_to_rgba8(dst.buffer(), tw, th)
+}
+
+fn resize_rgba8(rgba: &[u8], sw: u32, sh: u32, tw: u32, th: u32, use_alpha: bool) -> Option<RgbaImage> {
+    if (sw, sh) == (tw, th) {
+        return RgbaImage::from_raw(sw, sh, rgba.to_vec());
+    }
+    let src = ImageRef::new(sw, sh, rgba, PixelType::U8x4).ok()?;
+    let mut dst = Image::new(tw, th, PixelType::U8x4);
+    SIMD_RESIZER
+        .with(|r| r.borrow_mut().resize(&src, &mut dst, &resize_opts(use_alpha)))
+        .ok()?;
+    RgbaImage::from_raw(tw, th, dst.into_vec())
+}
+
+fn apply_orientation_rgba(img: RgbaImage, orientation: u8) -> RgbaImage {
+    if orientation == 1 {
+        return img;
+    }
+    if let Some(o) = image::metadata::Orientation::from_exif(orientation) {
+        let mut dyn_img = DynamicImage::ImageRgba8(img);
+        dyn_img.apply_orientation(o);
+        dyn_img.into_rgba8()
+    } else {
+        img
+    }
+}
 
 fn image_limits(l: &DecodeLimits) -> Limits {
     let mut lim = Limits::default();
@@ -757,36 +1024,141 @@ fn decode_limited(
     Ok((img, orient))
 }
 
-fn decode_file(path: &Path, l: &DecodeLimits) -> Result<(DynamicImage, u8)> {
-    let r = ImageReader::open(path)
-        .map_err(|e| MediaError::io(path, e))?
-        .with_guessed_format()
-        .map_err(|e| MediaError::io(path, e))?;
-    if r.format().is_none() {
-        return Err(MediaError::Unsupported(format!(
-            "unrecognised image format: {}",
-            path.display()
-        )));
+/// Decodes a JPEG from `bytes` with IDCT scaling (when `max_edge` is `Some` and the image is
+/// larger) and SIMD downscaling, returning `(rgba, natural_unoriented_width, natural_unoriented_height)`.
+///
+/// Strategy:
+/// 1. Linux runtime `libturbojpeg.so.0` (1/8..7/8 IDCT + SIMD directly to RGBA8) when available.
+/// 2. Pure-Rust `jpeg-decoder::Decoder::scale` (1/8, 1/4, 1/2 IDCT) for large downscales.
+/// 3. Pure-Rust `zune-jpeg` SIMD decoder with thread-local scratch buffer reuse.
+/// 4. `image` crate fallback for exotic color spaces/edge cases.
+pub fn decode_jpeg_scaled(
+    bytes: &[u8],
+    max_edge: Option<u32>,
+    limits: &DecodeLimits,
+) -> Result<(RgbaImage, u32, u32)> {
+    let info = parse_jpeg_header(bytes).ok_or_else(|| MediaError::Decode("invalid JPEG".into()))?;
+    check_pixels(info.width, info.height, limits)?;
+    if bytes.len() <= info.sos_offset + 2 {
+        return Err(MediaError::Decode("truncated JPEG".into()));
     }
-    decode_limited(r, l)
+    let (tw, th) = match max_edge {
+        Some(edge) => target_dims(info.width, info.height, edge),
+        None => (info.width, info.height),
+    };
+
+    // Tier 0: Pure-Rust 1/8 DC-only SWAR fast path for baseline JPEGs when 1/8 scale still
+    // covers the requested thumbnail edge (e.g. 6000x4000 -> 750x500 for <= 750px thumbs).
+    if let Some(edge) = max_edge
+        && info.sof == 0xC0
+        && info.width.max(info.height) / 8 >= edge
+        && let Some((dc_img, orig_w, orig_h)) = jpeg_dc::decode_dc_eighth(bytes)
+    {
+        let out = if (dc_img.width(), dc_img.height()) == (tw, th) {
+            dc_img
+        } else {
+            resize_rgba8(dc_img.as_raw(), dc_img.width(), dc_img.height(), tw, th, false)
+                .unwrap_or(dc_img)
+        };
+        return Ok((out, orig_w, orig_h));
+    }
+
+    // Tier 1: Linux runtime libturbojpeg.so.0 (SIMD Huffman + fractional IDCT straight to RGBA8).
+    if let Some(res) = turbojpeg_dl::decode_scaled_rgba(bytes, max_edge, limits) {
+        let (img, orig_w, orig_h) = res?;
+        let out = if (img.width(), img.height()) == (tw, th) {
+            img
+        } else {
+            resize_rgba8(img.as_raw(), img.width(), img.height(), tw, th, false)
+                .unwrap_or(img)
+        };
+        return Ok((out, orig_w, orig_h));
+    }
+
+    decode_jpeg_pure_rust(bytes, info.width, info.height, tw, th, max_edge, limits)
 }
 
-fn decode_jpeg_bytes(b: &[u8], l: &DecodeLimits) -> Result<(DynamicImage, u8)> {
-    let info = parse_jpeg_header(b).ok_or_else(|| MediaError::Decode("invalid JPEG".into()))?;
-    check_pixels(info.width, info.height, l)?;
-    let mut r = ImageReader::new(Cursor::new(b));
+/// Pure-Rust scaled JPEG decode path (Tier 2: Windows, minimal Linux/CI, or fallback when
+/// Tier 0 DC-only / Tier 1 libturbojpeg do not apply).
+pub(crate) fn decode_jpeg_pure_rust(
+    bytes: &[u8],
+    orig_w: u32,
+    orig_h: u32,
+    tw: u32,
+    th: u32,
+    max_edge: Option<u32>,
+    limits: &DecodeLimits,
+) -> Result<(RgbaImage, u32, u32)> {
+    // 2a. Direct `zune-jpeg` SIMD decode with thread-local scratch buffer reuse.
+    let need_resize = (tw, th) != (orig_w, orig_h);
+    let out_cs = if need_resize {
+        zune_core::colorspace::ColorSpace::RGB
+    } else {
+        zune_core::colorspace::ColorSpace::RGBA
+    };
+    let opts = zune_core::options::DecoderOptions::new_fast()
+        .set_max_width(65_535 * 4)
+        .set_max_height(65_535 * 4)
+        .jpeg_set_out_colorspace(out_cs);
+    let mut dec = zune_jpeg::JpegDecoder::new_with_options(Cursor::new(bytes), opts);
+    if dec.decode_headers().is_ok()
+        && let Some(buf_size) = dec.output_buffer_size()
+        && (buf_size as u64) <= limits.max_alloc_bytes
+    {
+        if need_resize && buf_size <= MAX_ZUNE_SCRATCH {
+            let decoded = ZUNE_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                if scratch.len() < buf_size {
+                    scratch.resize(buf_size, 0);
+                }
+                dec.decode_into(&mut scratch[..buf_size]).ok()?;
+                let info = dec.info()?;
+                resize_rgb8_to_rgba(
+                    &scratch[..buf_size],
+                    info.width as u32,
+                    info.height as u32,
+                    tw,
+                    th,
+                )
+            });
+            if let Some(rgba) = decoded {
+                return Ok((rgba, orig_w, orig_h));
+            }
+        } else if let Ok(pixels) = dec.decode()
+            && let Some(info) = dec.info()
+        {
+            let (dw, dh) = (info.width as u32, info.height as u32);
+            let rgba = if need_resize {
+                resize_rgb8_to_rgba(&pixels, dw, dh, tw, th)
+            } else {
+                RgbaImage::from_raw(dw, dh, pixels)
+            };
+            if let Some(rgba) = rgba {
+                return Ok((rgba, orig_w, orig_h));
+            }
+        }
+    }
+
+    // 2b. Final fallback through `image` (handles exotic CMYK/YCCK/etc. and reports errors).
+    let mut r = ImageReader::new(Cursor::new(bytes));
     r.set_format(image::ImageFormat::Jpeg);
-    decode_limited(r, l)
+    let (img, _) = decode_limited(r, limits)?;
+    let rgba = if let Some(edge) = max_edge {
+        fit(img, edge)
+    } else {
+        img.into_rgba8()
+    };
+    Ok((rgba, orig_w, orig_h))
 }
 
 /// Generates a thumbnail synchronously (used by the service workers; also usable directly).
 ///
-/// * JPEG: EXIF embedded thumbnail if it is ≥ `size` and has the same aspect ratio, else a
-///   full decode + fast box-downscale.
-/// * RAW: smallest embedded preview ≥ `size` (largest otherwise).
-/// * PNG/TIFF/WebP/GIF/BMP: `image` crate decode with pixel/alloc limits.
+/// * JPEG: EXIF embedded thumbnail if it is ≥ `size` and has the same aspect ratio (without
+///   reading the rest of the file), else IDCT-scaled decode + SIMD downscale on a single open.
+/// * RAW: smallest embedded preview ≥ `size` (largest otherwise), decoded with IDCT scaling.
+/// * PNG/TIFF/WebP/GIF/BMP: `image` crate decode with pixel/alloc limits + SIMD downscale.
 /// * Video: representative frame via ffmpeg (requires `ff`).
-/// * HEIC/AVIF: WIC thumbnail decode when the Windows codec is installed.
+/// * HEIC/AVIF: WIC/libheif thumbnail decode when available.
 pub fn generate_thumbnail(
     path: &Path,
     size: u32,
@@ -811,14 +1183,19 @@ pub fn generate_thumbnail(
         return Ok(ThumbImage::from_rgba(img));
     }
 
-    let head = bin_util::read_prefix(path, 128)?;
+    let mut file = File::open(path).map_err(|e| MediaError::io(path, e))?;
+    let mut head = Vec::with_capacity(128);
+    (&mut file)
+        .take(128)
+        .read_to_end(&mut head)
+        .map_err(|e| MediaError::io(path, e))?;
     if head.is_empty() {
         return Err(MediaError::corrupt("empty file"));
     }
     let fmt = detect_format(&head, &ext);
-    let (img, orientation) = match fmt {
+    let (rgba, orientation) = match fmt {
         ImageFormat::Jpeg => {
-            let prefix = bin_util::read_jpeg_header_prefix(path)?;
+            let mut prefix = bin_util::read_jpeg_prefix_from_file(&mut file, path, head)?;
             let main = parse_jpeg_header(&prefix);
             if let Some(m) = main {
                 check_pixels(m.width, m.height, limits)?;
@@ -837,134 +1214,107 @@ pub fn generate_thumbnail(
                 let ar_t = ti.width as f64 / ti.height.max(1) as f64;
                 let ar_m = m.width as f64 / m.height.max(1) as f64;
                 (ti.width.max(ti.height) >= size && (ar_t / ar_m - 1.0).abs() < 0.03)
-                    .then(|| decode_jpeg_bytes(t, limits).ok())
+                    .then(|| decode_jpeg_scaled(t, Some(size), limits).ok())
                     .flatten()
             });
             check()?;
             match thumb {
-                Some((img, _)) => (img, exif_orient.unwrap_or(1)),
+                Some((img, _, _)) => (img, exif_orient.unwrap_or(1)),
                 None => {
-                    let (img, o) = decode_file(path, limits)?;
-                    (img, exif_orient.unwrap_or(o))
+                    if let Ok(md) = file.metadata() {
+                        let remaining = (md.len() as usize).saturating_sub(prefix.len());
+                        if remaining as u64 > limits.max_alloc_bytes {
+                            return Err(MediaError::corrupt("JPEG file exceeds memory limit"));
+                        }
+                        prefix.reserve(remaining);
+                    }
+                    file.read_to_end(&mut prefix)
+                        .map_err(|e| MediaError::io(path, e))?;
+                    check()?;
+                    let (img, _, _) = decode_jpeg_scaled(&prefix, Some(size), limits)?;
+                    (img, exif_orient.unwrap_or(1))
                 }
             }
         }
         ImageFormat::TiffRaw | ImageFormat::Cr3 | ImageFormat::Raf => {
-            let p = raw_preview::extract_preview(path, PreviewPick::AtLeast(size))?;
+            let p =
+                raw_preview::extract_preview_from_file(file, path, head, PreviewPick::AtLeast(size))?;
             check()?;
-            let (img, _) = decode_jpeg_bytes(&p.jpeg, limits)?;
+            let (img, _, _) = decode_jpeg_scaled(&p.jpeg, Some(size), limits)?;
             (img, p.orientation as u8)
         }
-        ImageFormat::Heif => (
-            DynamicImage::ImageRgba8(crate::wic::decode_thumbnail_within(
-                path,
-                size,
-                limits.max_input_pixels,
-            )?),
-            1,
-        ),
-        _ => decode_file(path, limits)?,
+        ImageFormat::Heif => {
+            drop(file);
+            (
+                crate::wic::decode_thumbnail_within(path, size, limits.max_input_pixels)?,
+                1,
+            )
+        }
+        _ => {
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| MediaError::io(path, e))?;
+            let r = ImageReader::new(BufReader::new(file))
+                .with_guessed_format()
+                .map_err(|e| MediaError::io(path, e))?;
+            if r.format().is_none() {
+                return Err(MediaError::Unsupported(format!(
+                    "unrecognised image format: {}",
+                    path.display()
+                )));
+            }
+            let (img, o) = decode_limited(r, limits)?;
+            check()?;
+            (fit(img, size), o)
+        }
     };
     check()?;
-    let mut out = DynamicImage::ImageRgba8(fit(img, size));
-    if let Some(o) = image::metadata::Orientation::from_exif(orientation)
-        && orientation != 1
-    {
-        out.apply_orientation(o);
-    }
-    Ok(ThumbImage::from_rgba(out.to_rgba8()))
+    let out = apply_orientation_rgba(rgba, orientation);
+    Ok(ThumbImage::from_rgba(out))
 }
 
-/// Downscales so the long edge is ≤ `size` (never upscales): integer box reduction to
-/// within 2× of the target, then a Triangle filter for the final step.
+/// Downscales a borrowed `RgbaImage` so its long edge is ≤ `size` using SIMD convolution
+/// without cloning the full source buffer first.
+pub fn fit_rgba(img: &RgbaImage, size: u32) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    if w.max(h) <= size {
+        return img.clone();
+    }
+    let (tw, th) = target_dims(w, h, size);
+    resize_rgba8(img.as_raw(), w, h, tw, th, true)
+        .unwrap_or_else(|| image::imageops::resize(img, tw, th, image::imageops::FilterType::Triangle))
+}
+
+/// Downscales so the long edge is ≤ `size` (never upscales) using SIMD convolution
+/// (`fast_image_resize`), avoiding full-resolution RGB→RGBA expansion before resizing.
 pub fn fit(img: DynamicImage, size: u32) -> RgbaImage {
     let (w, h) = (img.width(), img.height());
     let long = w.max(h);
     if long <= size {
-        return img.to_rgba8();
+        return img.into_rgba8();
     }
-    // Target from the original dimensions (box reduction floors and would skew aspect).
-    let scale = size as f64 / long as f64;
-    let tw = ((w as f64 * scale).round() as u32).clamp(1, size);
-    let th = ((h as f64 * scale).round() as u32).clamp(1, size);
-    let k = long / size;
-    let img = if k >= 2 { box_reduce(img, k) } else { img };
-    let (w2, h2) = (img.width(), img.height());
-    let rgba = img.to_rgba8();
-    if (tw, th) == (w2, h2) {
-        return rgba;
-    }
-    image::imageops::resize(&rgba, tw, th, image::imageops::FilterType::Triangle)
-}
-
-/// Area-average reduction by an integer factor `k`, on 8-bit buffers in their native layout.
-fn box_reduce(img: DynamicImage, k: u32) -> DynamicImage {
+    let (tw, th) = target_dims(w, h, size);
     match img {
-        DynamicImage::ImageRgb8(b) => {
-            let (w, h) = b.dimensions();
-            let (ow, oh, data) = box_reduce_raw(b.as_raw(), w, h, 3, k);
-            image::RgbImage::from_raw(ow, oh, data)
-                .map(DynamicImage::ImageRgb8)
-                .unwrap_or_else(|| DynamicImage::ImageRgb8(b))
-        }
-        DynamicImage::ImageRgba8(b) => {
-            let (w, h) = b.dimensions();
-            let (ow, oh, data) = box_reduce_raw(b.as_raw(), w, h, 4, k);
-            RgbaImage::from_raw(ow, oh, data)
-                .map(DynamicImage::ImageRgba8)
-                .unwrap_or_else(|| DynamicImage::ImageRgba8(b))
-        }
-        DynamicImage::ImageLuma8(b) => {
-            let (w, h) = b.dimensions();
-            let (ow, oh, data) = box_reduce_raw(b.as_raw(), w, h, 1, k);
-            image::GrayImage::from_raw(ow, oh, data)
-                .map(DynamicImage::ImageLuma8)
-                .unwrap_or_else(|| DynamicImage::ImageLuma8(b))
-        }
+        DynamicImage::ImageRgb8(b) => resize_rgb8_to_rgba(b.as_raw(), w, h, tw, th)
+            .unwrap_or_else(|| {
+                let rgba = DynamicImage::ImageRgb8(b).into_rgba8();
+                image::imageops::resize(&rgba, tw, th, image::imageops::FilterType::Triangle)
+            }),
+        DynamicImage::ImageRgba8(b) => resize_rgba8(b.as_raw(), w, h, tw, th, true)
+            .unwrap_or_else(|| {
+                image::imageops::resize(&b, tw, th, image::imageops::FilterType::Triangle)
+            }),
+        DynamicImage::ImageLuma8(b) => resize_luma8_to_rgba(b.as_raw(), w, h, tw, th)
+            .unwrap_or_else(|| {
+                let rgba = DynamicImage::ImageLuma8(b).into_rgba8();
+                image::imageops::resize(&rgba, tw, th, image::imageops::FilterType::Triangle)
+            }),
         other => {
-            let b = other.to_rgba8();
-            let (w, h) = b.dimensions();
-            let (ow, oh, data) = box_reduce_raw(b.as_raw(), w, h, 4, k);
-            RgbaImage::from_raw(ow, oh, data)
-                .map(DynamicImage::ImageRgba8)
-                .unwrap_or_else(|| DynamicImage::ImageRgba8(b))
+            let rgba = other.into_rgba8();
+            resize_rgba8(rgba.as_raw(), w, h, tw, th, true).unwrap_or_else(|| {
+                image::imageops::resize(&rgba, tw, th, image::imageops::FilterType::Triangle)
+            })
         }
     }
-}
-
-fn box_reduce_raw(src: &[u8], w: u32, h: u32, c: usize, k: u32) -> (u32, u32, Vec<u8>) {
-    let k = k.max(1);
-    let (ow, oh) = ((w / k).max(1), (h / k).max(1));
-    let (w, ku) = (w as usize, k as usize);
-    let (kx, ky) = (ku.min(w), ku.min(h as usize));
-    let row_len = w * c;
-    let mut out = vec![0u8; ow as usize * oh as usize * c];
-    let mut acc = vec![0u32; ow as usize * c];
-    let div = (kx * ky) as u32;
-    let half = div / 2;
-    for oy in 0..oh as usize {
-        acc.iter_mut().for_each(|a| *a = 0);
-        for dy in 0..ky {
-            let y = oy * ky + dy;
-            let Some(row) = src.get(y * row_len..(y + 1) * row_len) else {
-                break;
-            };
-            for ox in 0..ow as usize {
-                let base = ox * kx * c;
-                let a = &mut acc[ox * c..ox * c + c];
-                for px in row[base..base + kx * c].chunks_exact(c) {
-                    for ch in 0..c {
-                        a[ch] += px[ch] as u32;
-                    }
-                }
-            }
-        }
-        let orow = &mut out[oy * ow as usize * c..(oy + 1) * ow as usize * c];
-        for (o, a) in orow.iter_mut().zip(acc.iter()) {
-            *o = ((a + half) / div) as u8;
-        }
-    }
-    (ow, oh, out)
 }
 
 #[cfg(test)]
@@ -980,14 +1330,6 @@ mod tests {
     }
 
     #[test]
-    fn box_reduce_averages() {
-        let src: Vec<u8> = vec![0, 100, 200, 255];
-        let (w, h, d) = box_reduce_raw(&src, 2, 2, 1, 2);
-        assert_eq!((w, h), (1, 1));
-        assert_eq!(d, vec![139]);
-    }
-
-    #[test]
     fn fit_never_upscales_and_keeps_aspect() {
         let img = DynamicImage::new_rgb8(100, 50);
         let t = fit(img, 256);
@@ -998,6 +1340,73 @@ mod tests {
         let img = DynamicImage::new_rgb8(4000, 6000);
         let t = fit(img, 300);
         assert_eq!(t.dimensions(), (200, 300));
+    }
+
+    #[test]
+    fn simd_fit_preserves_colors_across_pixel_layouts() {
+        let rgb = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            512,
+            256,
+            image::Rgb([40, 120, 220]),
+        ));
+        let out = fit(rgb, 128);
+        assert_eq!(out.dimensions(), (128, 64));
+        let p = out.get_pixel(64, 32).0;
+        assert!((p[0] as i32 - 40).abs() <= 2 && (p[1] as i32 - 120).abs() <= 2 && p[3] == 255);
+
+        let gray = DynamicImage::ImageLuma8(image::GrayImage::from_pixel(
+            400,
+            200,
+            image::Luma([180]),
+        ));
+        let out = fit(gray, 100);
+        assert_eq!(out.dimensions(), (100, 50));
+        assert_eq!(out.get_pixel(50, 25).0, [180, 180, 180, 255]);
+
+        let rgba = DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+            400,
+            400,
+            image::Rgba([200, 80, 40, 128]),
+        ));
+        let out = fit(rgba, 100);
+        assert_eq!(out.dimensions(), (100, 100));
+        let p = out.get_pixel(50, 50).0;
+        assert!((p[0] as i32 - 200).abs() <= 2 && (p[3] as i32 - 128).abs() <= 2);
+    }
+
+    #[test]
+    fn pure_rust_scaled_jpeg_matches_dimensions_and_rejects_corrupt() {
+        let img = image::RgbImage::from_fn(1200, 800, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 90])
+        });
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85)
+            .encode(img.as_raw(), 1200, 800, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let (rgba, w, h) =
+            decode_jpeg_pure_rust(&jpeg, 1200, 800, 256, 171, Some(256), &DecodeLimits::default())
+                .unwrap();
+        assert_eq!((w, h), (1200, 800));
+        assert_eq!(rgba.dimensions(), (256, 171));
+
+        // Corrupt bytes fail cleanly.
+        assert!(decode_jpeg_scaled(b"\xFF\xD8\xFF\xE0notajpeg", Some(128), &DecodeLimits::default()).is_err());
+    }
+
+    #[test]
+    fn deferred_ff_tools_not_discovered_at_service_construction() {
+        let svc = ThumbnailService::new(ThumbConfig {
+            cache_dir: None,
+            ff_tools: None,
+            ffmpeg_dir: None,
+            ..Default::default()
+        });
+        assert!(
+            !svc.ff_tools_initialized(),
+            "ThumbnailService::new must not synchronously scan PATH for ffmpeg"
+        );
+        let _ = svc.ff_tools();
+        assert!(svc.ff_tools_initialized());
     }
 
     #[test]

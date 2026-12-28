@@ -1303,6 +1303,7 @@ impl eframe::App for ZxrawApp {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        crate::startup::mark_first_frame();
         let ctx = ui.ctx().clone();
         let dark = match *self.settings.theme {
             ThemeChoice::Dark => true,
