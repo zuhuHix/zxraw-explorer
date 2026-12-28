@@ -2286,7 +2286,7 @@ fn live_volumes() -> Vec<VolumeSpace> {
     } else {
         crate::platform::drives()
             .into_iter()
-            .filter(|drive| drive.available)
+            .filter(|drive| drive.available && drive.mounted)
             .map(|drive| VolumeSpace {
                 root: drive.root,
                 free_bytes: drive.free,

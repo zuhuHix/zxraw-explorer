@@ -296,6 +296,7 @@ pub fn open_with_window(app: &mut ZxrawApp, ctx: &egui::Context) {
         }
         ui.add_space(6.0);
 
+        let mut visible_ids: Vec<String> = Vec::new();
         if dlg.loading {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -324,6 +325,19 @@ pub fn open_with_window(app: &mut ZxrawApp, ctx: &egui::Context) {
                             || a.desktop_id.to_ascii_lowercase().contains(&needle))
                 })
                 .collect();
+            let show_others = filtering || dlg.show_all || recommended.is_empty();
+            visible_ids.extend(recommended.iter().map(|a| a.desktop_id.clone()));
+            if show_others {
+                visible_ids.extend(others.iter().map(|a| a.desktop_id.clone()));
+            }
+            if search.changed()
+                || dlg
+                    .selected_id
+                    .as_ref()
+                    .is_some_and(|id| !visible_ids.contains(id))
+            {
+                dlg.selected_id = visible_ids.first().cloned();
+            }
 
             egui::ScrollArea::vertical()
                 .max_height(260.0)
@@ -363,7 +377,6 @@ pub fn open_with_window(app: &mut ZxrawApp, ctx: &egui::Context) {
 
                     if !others.is_empty() {
                         ui.add_space(6.0);
-                        let expanded = filtering || dlg.show_all || recommended.is_empty();
                         if !filtering && !recommended.is_empty() {
                             if ui
                                 .small_button(if dlg.show_all {
@@ -376,7 +389,7 @@ pub fn open_with_window(app: &mut ZxrawApp, ctx: &egui::Context) {
                                 dlg.show_all = !dlg.show_all;
                             }
                         }
-                        if expanded {
+                        if show_others {
                             ui.label(
                                 RichText::new("OTHER APPLICATIONS")
                                     .small()
@@ -412,6 +425,7 @@ pub fn open_with_window(app: &mut ZxrawApp, ctx: &egui::Context) {
             let chosen = dlg
                 .selected_id
                 .as_deref()
+                .filter(|id| visible_ids.iter().any(|v| v == id))
                 .and_then(|id| dlg.apps.iter().find(|a| a.desktop_id == id))
                 .cloned();
             if (ui

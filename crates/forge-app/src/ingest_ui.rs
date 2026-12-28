@@ -633,6 +633,7 @@ pub fn window(app: &mut ZxrawApp, ctx: &egui::Context) {
         .drives
         .lock()
         .iter()
+        .filter(|drive| drive.mounted)
         .map(|drive| FreeDrive {
             root: drive.root.clone(),
             free: drive.free,
@@ -644,7 +645,7 @@ pub fn window(app: &mut ZxrawApp, ctx: &egui::Context) {
         .drives
         .lock()
         .iter()
-        .filter(|drive| drive.kind == "Removable" && drive.available)
+        .filter(|drive| drive.kind == "Removable" && drive.available && drive.mounted)
         .cloned()
         .collect::<Vec<_>>();
     let focused_folder = app.pane().path.clone();
@@ -1209,6 +1210,7 @@ fn live_free_drives() -> Vec<FreeDrive> {
     } else {
         crate::platform::drives()
             .into_iter()
+            .filter(|drive| drive.mounted)
             .map(|drive| FreeDrive {
                 root: drive.root,
                 free: drive.free,

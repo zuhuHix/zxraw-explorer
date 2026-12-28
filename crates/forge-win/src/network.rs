@@ -187,6 +187,37 @@ fn percent_encode_component(s: &str) -> String {
     out
 }
 
+fn percent_decode_str(s: &str) -> std::result::Result<String, String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Some(v) = std::str::from_utf8(&b[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| format!("invalid UTF-8 escape in \"{s}\""))
+}
+
+fn validate_decoded_segment(seg: &str) -> std::result::Result<(), String> {
+    if seg.is_empty() || seg == "." || seg == ".." {
+        return Err("The path cannot contain '.' or '..' segments.".into());
+    }
+    if seg.contains('/') || seg.contains('\\') || seg.chars().any(char::is_control) {
+        return Err(format!("Invalid path segment \"{seg}\"."));
+    }
+    Ok(())
+}
+
 fn strip_scheme_ci<'a>(input: &'a str, scheme: &str) -> Option<&'a str> {
     if input.len() >= scheme.len()
         && input.is_char_boundary(scheme.len())
@@ -260,7 +291,15 @@ pub fn parse_remote_uri(input: &str) -> std::result::Result<RemoteUri, String> {
             if u.is_empty() || u.contains('@') || u.contains(':') {
                 return Err(format!("Invalid user name in \"{trimmed}\"."));
             }
-            (Some(u.to_string()), hp)
+            let decoded_u = percent_decode_str(u)?;
+            if decoded_u.is_empty()
+                || decoded_u.contains('/')
+                || decoded_u.contains('\\')
+                || decoded_u.chars().any(char::is_control)
+            {
+                return Err(format!("Invalid user name in \"{trimmed}\"."));
+            }
+            (Some(decoded_u), hp)
         }
         None => (None, authority),
     };
@@ -287,8 +326,17 @@ pub fn parse_remote_uri(input: &str) -> std::result::Result<RemoteUri, String> {
         (format!("[{ipv6}]"), port)
     } else if scheme == RemoteScheme::Mtp {
         // MTP device identifiers may contain brackets/colons like `[usb:001,004]`.
-        (host_port.to_string(), None)
+        let decoded_host = percent_decode_str(host_port)?;
+        if decoded_host.is_empty() || decoded_host.chars().any(char::is_control) {
+            return Err(format!("Invalid MTP host \"{host_port}\"."));
+        }
+        (decoded_host, None)
     } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        if h.contains(':') {
+            return Err(format!(
+                "Invalid host \"{host_port}\" (wrap IPv6 addresses in brackets)."
+            ));
+        }
         let parsed: u16 = p
             .parse()
             .ok()
@@ -303,11 +351,11 @@ pub fn parse_remote_uri(input: &str) -> std::result::Result<RemoteUri, String> {
         return Err(format!("Invalid host \"{host}\"."));
     }
 
-    let segments: Vec<&str> = raw_path.split('/').filter(|s| !s.is_empty()).collect();
-    for seg in &segments {
-        if *seg == "." || *seg == ".." {
-            return Err("The path cannot contain '.' or '..' segments.".into());
-        }
+    let mut segments: Vec<String> = Vec::new();
+    for raw_seg in raw_path.split('/').filter(|s| !s.is_empty()) {
+        let decoded = percent_decode_str(raw_seg)?;
+        validate_decoded_segment(&decoded)?;
+        segments.push(decoded);
     }
 
     let (share, subpath) = match scheme {
@@ -315,7 +363,7 @@ pub fn parse_remote_uri(input: &str) -> std::result::Result<RemoteUri, String> {
             let Some((first, tail)) = segments.split_first() else {
                 return Err("Add the share name after the server, for example smb://nas/photos.".into());
             };
-            (Some((*first).to_string()), tail.join("/"))
+            (Some(first.clone()), tail.join("/"))
         }
         RemoteScheme::Sftp
         | RemoteScheme::Ftp
@@ -623,12 +671,107 @@ pub(crate) mod linux {
         }
     }
 
+    /// Prompt recognised on the final line of `gio mount`'s PTY output.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum PtyPrompt {
+        UnsupportedInteractive,
+        SavePassword,
+        Password,
+        Domain,
+        User,
+    }
+
+    /// Rejects CR/LF or other control characters in credentials before writing to a PTY.
+    pub(crate) fn validate_credentials(creds: &MountCredentials) -> std::result::Result<(), String> {
+        let bad = |s: &str| s.chars().any(char::is_control);
+        if bad(&creds.username)
+            || creds.domain.as_deref().is_some_and(bad)
+            || bad(&creds.password)
+        {
+            return Err("Credentials cannot contain newlines or control characters.".into());
+        }
+        Ok(())
+    }
+
+    /// Classifies only the final incomplete line of PTY output in strict precedence order:
+    /// unhandled SSH host-key/passphrase prompts first, then save-password, then password,
+    /// then domain, then user.
+    pub(crate) fn classify_pty_prompt(pending: &str) -> Option<PtyPrompt> {
+        let last = pending
+            .rsplit(['\n', '\r'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if last.is_empty() {
+            return None;
+        }
+        let lower = last.to_ascii_lowercase();
+        if lower.contains("continue connecting")
+            || lower.contains("authenticity of host")
+            || lower.contains("are you sure you want to continue")
+            || lower.contains("enter passphrase")
+        {
+            return Some(PtyPrompt::UnsupportedInteractive);
+        }
+        if (lower.contains("save password") || lower.contains("remember"))
+            && (lower.ends_with('?') || lower.ends_with(':') || lower.ends_with(']'))
+        {
+            return Some(PtyPrompt::SavePassword);
+        }
+        if lower.contains("password") && lower.ends_with(':') {
+            return Some(PtyPrompt::Password);
+        }
+        if lower.contains("domain") && lower.ends_with(':') {
+            return Some(PtyPrompt::Domain);
+        }
+        if (lower.starts_with("user") || lower.contains("username")) && lower.ends_with(':') {
+            return Some(PtyPrompt::User);
+        }
+        None
+    }
+
+    /// Removes literal password occurrences and interactive prompt lines from PTY output while
+    /// preserving error diagnostics (such as wrong-password or authentication-failed messages).
+    pub(crate) fn scrub_pty_output(output: &str, password: &str) -> String {
+        let redacted = if !password.is_empty() {
+            output.replace(password, "[redacted]")
+        } else {
+            output.to_string()
+        };
+        redacted
+            .lines()
+            .filter(|line| classify_pty_prompt(line).is_none())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn zeroize_string(s: &mut String) {
+        // SAFETY: overwrites UTF-8 backing buffer with zeroes before clearing.
+        unsafe {
+            for b in s.as_bytes_mut() {
+                std::ptr::write_volatile(b, 0);
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        }
+        s.clear();
+    }
+
+    fn zeroize_bytes(buf: &mut [u8]) {
+        for b in buf.iter_mut() {
+            // SAFETY: valid mutable reference.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Runs `gio mount -- <url>` attached to a private PTY so interactive username / domain /
     /// password prompts can be answered without passing secrets in arguments or logs.
     fn gio_mount_with_pty(url: &str, creds: &MountCredentials) -> Result<Connect> {
         use std::ffi::CStr;
         use std::io::Write as _;
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        validate_credentials(creds).map_err(WinError::Invalid)?;
 
         // SAFETY: POSIX PTY setup using standard libc calls.
         let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
@@ -700,7 +843,6 @@ pub(crate) mod linux {
                 source,
             })?;
 
-        // Convert master fd to File for reads/writes; set non-blocking via poll.
         let mut master_file = std::fs::File::from(master);
         let started = Instant::now();
         let mut output = String::new();
@@ -708,70 +850,109 @@ pub(crate) mod linux {
         let mut sent_user = false;
         let mut sent_domain = false;
         let mut sent_pass = 0u8;
+        let mut pty_open = true;
         let mut buf = [0u8; 512];
+        let mut early_err: Option<WinError> = None;
 
         let status = loop {
-            let mut pfd = libc::pollfd {
-                fd: master_file.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: valid pollfd pointer for 1 entry.
-            let ready = unsafe { libc::poll(&mut pfd, 1, 50) };
-            if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
-                let n = unsafe {
-                    libc::read(
-                        master_file.as_raw_fd(),
-                        buf.as_mut_ptr().cast(),
-                        buf.len(),
-                    )
+            if pty_open {
+                let mut pfd = libc::pollfd {
+                    fd: master_file.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
                 };
-                if n > 0 {
-                    let chunk = String::from_utf8_lossy(&buf[..n as usize]);
-                    output.push_str(&chunk);
-                    pending.push_str(&chunk);
-                    let lower = pending.to_ascii_lowercase();
-                    if (lower.contains("user") && lower.ends_with(": ")) && !sent_user {
-                        let _ = writeln!(master_file, "{}", creds.username);
-                        let _ = master_file.flush();
-                        sent_user = true;
-                        pending.clear();
-                    } else if (lower.contains("domain") && lower.ends_with(": ")) && !sent_domain {
-                        let _ = writeln!(master_file, "{}", creds.domain.as_deref().unwrap_or(""));
-                        let _ = master_file.flush();
-                        sent_domain = true;
-                        pending.clear();
-                    } else if lower.contains("password") && lower.trim_end().ends_with(':') {
-                        if sent_pass >= 1 {
-                            // Server rejected the password and re-prompted; stop immediately.
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return Err(WinError::Api {
-                                op: "gio mount",
-                                code: 0,
-                                message: "The user name or password was not accepted.".into(),
-                            });
+                // SAFETY: valid pollfd pointer for 1 entry.
+                let ready = unsafe { libc::poll(&mut pfd, 1, 50) };
+                if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                    let n = unsafe {
+                        libc::read(
+                            master_file.as_raw_fd(),
+                            buf.as_mut_ptr().cast(),
+                            buf.len(),
+                        )
+                    };
+                    if n > 0 {
+                        let chunk = String::from_utf8_lossy(&buf[..n as usize]);
+                        output.push_str(&chunk);
+                        pending.push_str(&chunk);
+                        if let Some(prompt) = classify_pty_prompt(&pending) {
+                            match prompt {
+                                PtyPrompt::UnsupportedInteractive => {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    early_err = Some(WinError::Api {
+                                        op: "gio mount",
+                                        code: 0,
+                                        message: "This server requires verifying an SSH host key \
+                                            or unlocking an SSH key passphrase. Connect once in a \
+                                            terminal (or add the key to ssh-agent) and try again."
+                                            .into(),
+                                    });
+                                    break None;
+                                }
+                                PtyPrompt::SavePassword => {
+                                    let _ = writeln!(
+                                        master_file,
+                                        "{}",
+                                        if creds.remember { "y" } else { "n" }
+                                    );
+                                    let _ = master_file.flush();
+                                    zeroize_string(&mut pending);
+                                }
+                                PtyPrompt::Password => {
+                                    if sent_pass >= 1 {
+                                        let _ = child.kill();
+                                        let _ = child.wait();
+                                        early_err = Some(WinError::Api {
+                                            op: "gio mount",
+                                            code: 0,
+                                            message: "The user name or password was not accepted."
+                                                .into(),
+                                        });
+                                        break None;
+                                    }
+                                    let _ = writeln!(master_file, "{}", creds.password);
+                                    let _ = master_file.flush();
+                                    sent_pass += 1;
+                                    zeroize_string(&mut pending);
+                                }
+                                PtyPrompt::Domain if !sent_domain => {
+                                    let _ = writeln!(
+                                        master_file,
+                                        "{}",
+                                        creds.domain.as_deref().unwrap_or("")
+                                    );
+                                    let _ = master_file.flush();
+                                    sent_domain = true;
+                                    zeroize_string(&mut pending);
+                                }
+                                PtyPrompt::User if !sent_user => {
+                                    let _ = writeln!(master_file, "{}", creds.username);
+                                    let _ = master_file.flush();
+                                    sent_user = true;
+                                    zeroize_string(&mut pending);
+                                }
+                                _ => {}
+                            }
                         }
-                        let _ = writeln!(master_file, "{}", creds.password);
-                        let _ = master_file.flush();
-                        sent_pass += 1;
-                        pending.clear();
-                    } else if (lower.contains("save password") || lower.contains("remember"))
-                        && (lower.ends_with('?') || lower.ends_with(": ") || lower.ends_with("] "))
-                    {
-                        let _ = writeln!(master_file, "{}", if creds.remember { "y" } else { "n" });
-                        let _ = master_file.flush();
-                        pending.clear();
+                    } else {
+                        pty_open = false;
                     }
+                } else if ready > 0
+                    && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+                {
+                    pty_open = false;
                 }
+            } else {
+                std::thread::sleep(Duration::from_millis(25));
             }
             match child.try_wait() {
-                Ok(Some(status)) => break status,
+                Ok(Some(status)) => break Some(status),
                 Ok(None) if started.elapsed() < MOUNT_TIMEOUT => continue,
                 Ok(None) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(WinError::Api {
+                    early_err = Some(WinError::Api {
                         op: "gio mount",
                         code: 0,
                         message: format!(
@@ -779,27 +960,30 @@ pub(crate) mod linux {
                             MOUNT_TIMEOUT.as_secs()
                         ),
                     });
+                    break None;
                 }
                 Err(source) => {
-                    return Err(WinError::Io {
+                    early_err = Some(WinError::Io {
                         op: "gio mount",
                         path: PathBuf::from(url),
                         source,
                     });
+                    break None;
                 }
             }
         };
 
-        // Never echo any sensitive prompt text in the classified error.
-        let clean_lines: String = output
-            .lines()
-            .filter(|l| {
-                let low = l.to_ascii_lowercase();
-                !low.contains("password") && !low.starts_with("user") && !low.starts_with("domain")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        classify(status.success(), &clean_lines)
+        let result = if let Some(err) = early_err {
+            Err(err)
+        } else {
+            let status = status.expect("loop exited with status or early_err");
+            let clean = scrub_pty_output(&output, &creds.password);
+            classify(status.success(), &clean)
+        };
+        zeroize_string(&mut output);
+        zeroize_string(&mut pending);
+        zeroize_bytes(&mut buf);
+        result
     }
 
     fn gio_mount_raw(url: &str, display_path: &Path) -> Result<Connect> {
@@ -1145,6 +1329,61 @@ pub(crate) mod linux {
             );
             assert_eq!(parse_gio_info_local_path("type: directory\n"), None);
         }
+
+        #[test]
+        fn pty_prompt_classifier_and_credential_validation_follow_strict_order() {
+            // Save password must match before Password even though both contain "password".
+            assert_eq!(
+                classify_pty_prompt("Password:\nSave password in keyring? [y/N]: "),
+                Some(PtyPrompt::SavePassword)
+            );
+            // Password prompt containing "user" in text must match Password, not User.
+            assert_eq!(
+                classify_pty_prompt("Password for user alice on nas: "),
+                Some(PtyPrompt::Password)
+            );
+            // Only the final line is matched.
+            assert_eq!(
+                classify_pty_prompt("User [alice]: \nPassword: "),
+                Some(PtyPrompt::Password)
+            );
+            assert_eq!(
+                classify_pty_prompt("Domain [WORKGROUP]: "),
+                Some(PtyPrompt::Domain)
+            );
+            assert_eq!(
+                classify_pty_prompt("User [zuhu]: "),
+                Some(PtyPrompt::User)
+            );
+            // Unhandled SSH host-key & passphrase prompts fail fast.
+            assert_eq!(
+                classify_pty_prompt(
+                    "The authenticity of host 'box' can't be established.\nAre you sure you want to continue connecting (yes/no)? "
+                ),
+                Some(PtyPrompt::UnsupportedInteractive)
+            );
+            assert_eq!(
+                classify_pty_prompt("Enter passphrase for key '/home/u/.ssh/id_ed25519': "),
+                Some(PtyPrompt::UnsupportedInteractive)
+            );
+
+            // Scrubbing strips the secret and prompt lines while keeping password-error lines.
+            let scrubbed = scrub_pty_output(
+                "User [alice]: \nPassword: \nError: bad password s3cr3t!",
+                "s3cr3t!",
+            );
+            assert!(!scrubbed.contains("s3cr3t!"));
+            assert!(scrubbed.contains("bad password"));
+
+            // Credentials with newlines/controls are rejected.
+            let bad = MountCredentials {
+                username: "alice\nbob".into(),
+                domain: None,
+                password: "ok".into(),
+                remember: false,
+            };
+            assert!(validate_credentials(&bad).is_err());
+        }
     }
 }
 
@@ -1162,6 +1401,12 @@ mod tests {
         assert_eq!(smb.share.as_deref(), Some("My Share"));
         assert_eq!(smb.subpath, "2026");
         assert_eq!(smb.to_gio_uri(), "smb://alice@nas.local:445/My%20Share/2026");
+
+        // Already percent-encoded URI does NOT double-encode (`%20` stays `%20`, not `%2520`).
+        let encoded = parse_remote_uri("smb://nas.local/My%20Share/Raw%202026").unwrap();
+        assert_eq!(encoded.share.as_deref(), Some("My Share"));
+        assert_eq!(encoded.subpath, "Raw 2026");
+        assert_eq!(encoded.to_gio_uri(), "smb://nas.local/My%20Share/Raw%202026");
 
         let ssh = parse_remote_uri("ssh://dev@box.example.com:2222/srv/photos").unwrap();
         assert_eq!(ssh.scheme, RemoteScheme::Sftp);
@@ -1204,8 +1449,12 @@ mod tests {
             "sftp://-evil-flag/path",
             "sftp://host:0/path",
             "sftp://host:99999/path",
+            "sftp://fe80::1/path",
+            "sftp://host:1:2/path",
             "sftp://host/a/../b",
+            "sftp://host/%2e%2e/etc",
             "smb://nas/share/a\nb",
+            "smb://nas/share/a%0Ab",
             "mtp://user@phone/",
         ] {
             assert!(parse_remote_uri(bad).is_err(), "{bad:?} should be rejected");

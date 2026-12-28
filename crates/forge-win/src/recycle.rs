@@ -338,8 +338,12 @@ pub fn trash_summary() -> TrashSummary {
 }
 
 /// Path to the user's home Trash `files/` folder on Linux, when known.
+/// Returns `None` when the recycle sandbox is active.
 #[cfg(target_os = "linux")]
 pub fn trash_files_dir() -> Option<PathBuf> {
+    if crate::shell::recycle_sandbox_active() {
+        return None;
+    }
     linux::home_trash_files_dir()
 }
 
@@ -352,6 +356,9 @@ pub fn trash_files_dir() -> Option<PathBuf> {
 /// and using `RENAME_NOREPLACE` so an existing file is never overwritten.
 #[cfg(target_os = "linux")]
 pub fn restore_trash_entry(entry: &TrashEntry) -> crate::Result<RestoreOutcome> {
+    if crate::shell::recycle_sandbox_active() {
+        return Err(crate::WinError::Unsupported);
+    }
     linux::restore_trash_entry_to(entry, &entry.original_path)
 }
 
@@ -366,6 +373,9 @@ pub fn restore_trash_entry_to(
     entry: &TrashEntry,
     destination: &Path,
 ) -> crate::Result<RestoreOutcome> {
+    if crate::shell::recycle_sandbox_active() {
+        return Err(crate::WinError::Unsupported);
+    }
     linux::restore_trash_entry_to(entry, destination)
 }
 
@@ -380,6 +390,9 @@ pub fn restore_trash_entry_to(
 /// Permanently deletes a single item from the Trash without following links or crossing mounts.
 #[cfg(target_os = "linux")]
 pub fn delete_trash_entry_permanently(entry: &TrashEntry) -> crate::Result<()> {
+    if crate::shell::recycle_sandbox_active() {
+        return Err(crate::WinError::Unsupported);
+    }
     linux::delete_trash_entry_permanently(entry)
 }
 

@@ -55,11 +55,12 @@ pub struct Drive {
 /// Result of an async drive mount or unmount/eject action.
 pub(crate) enum DriveOpResult {
     Unmounted {
+        root: PathBuf,
         label: String,
-        ejected: bool,
         result: Result<forge_win::drives::UnmountOutcome, String>,
     },
     Mounted {
+        root: PathBuf,
         label: String,
         result: Result<PathBuf, String>,
     },
@@ -241,7 +242,9 @@ impl SidebarState {
                     let list = crate::platform::drives();
                     // A timed-out drive query leaves its worker thread blocked in the OS;
                     // back off so a dead network share can't accumulate threads.
-                    let any_hung = list.iter().any(|d| !d.available && d.kind == "Network");
+                    let any_hung = list
+                        .iter()
+                        .any(|d| !d.available && (d.kind == "Network" || d.mount_uri.is_some()));
                     let changed = {
                         let mut g = d.lock();
                         let changed = drives_changed(&g, &list);
@@ -316,6 +319,7 @@ pub(crate) fn start_unmount(app: &mut ZxrawApp, drive: Drive, eject: bool, ctx: 
     };
     let tx = app.sidebar.drive_ops_tx.clone();
     let repaint = ctx.clone();
+    let op_root = drive.root.clone();
     let _ = std::thread::Builder::new()
         .name("drive-unmount".into())
         .spawn(move || {
@@ -330,8 +334,8 @@ pub(crate) fn start_unmount(app: &mut ZxrawApp, drive: Drive, eject: bool, ctx: 
                 other => other.to_string(),
             });
             let _ = tx.send(DriveOpResult::Unmounted {
+                root: op_root,
                 label,
-                ejected: eject,
                 result,
             });
             repaint.request_repaint();
@@ -350,6 +354,7 @@ fn start_mount(app: &mut ZxrawApp, drive: Drive, ctx: &egui::Context) {
     };
     let tx = app.sidebar.drive_ops_tx.clone();
     let repaint = ctx.clone();
+    let op_root = drive.root.clone();
     let _ = std::thread::Builder::new()
         .name("drive-mount".into())
         .spawn(move || {
@@ -361,7 +366,11 @@ fn start_mount(app: &mut ZxrawApp, drive: Drive, ctx: &egui::Context) {
                 forge_win::WinError::Api { message, .. } => message,
                 other => other.to_string(),
             });
-            let _ = tx.send(DriveOpResult::Mounted { label, result });
+            let _ = tx.send(DriveOpResult::Mounted {
+                root: op_root,
+                label,
+                result,
+            });
             repaint.request_repaint();
         });
 }
@@ -374,33 +383,41 @@ fn poll_drive_ops(app: &mut ZxrawApp) {
     if results.is_empty() {
         return;
     }
-    app.sidebar.busy_drives.clear();
     for res in results {
         match res {
             DriveOpResult::Unmounted {
+                root,
                 label,
-                ejected,
                 result,
-            } => match result {
-                Ok(forge_win::drives::UnmountOutcome::Ejected) => {
-                    app.toast(format!("Safely ejected {label}"));
-                    app.sidebar.refresh_drives_now();
+            } => {
+                app.sidebar.busy_drives.remove(&root);
+                match result {
+                    Ok(forge_win::drives::UnmountOutcome::Ejected) => {
+                        app.toast(format!("Safely ejected {label}"));
+                        app.sidebar.refresh_drives_now();
+                    }
+                    Ok(forge_win::drives::UnmountOutcome::Unmounted) => {
+                        app.toast(format!("Unmounted {label}"));
+                        app.sidebar.refresh_drives_now();
+                    }
+                    Err(e) => app.toast_err(format!("Could not unmount {label}: {e}")),
                 }
-                Ok(forge_win::drives::UnmountOutcome::Unmounted) => {
-                    let verb = if ejected { "Unmounted" } else { "Unmounted" };
-                    app.toast(format!("{verb} {label}"));
-                    app.sidebar.refresh_drives_now();
+            }
+            DriveOpResult::Mounted {
+                root,
+                label,
+                result,
+            } => {
+                app.sidebar.busy_drives.remove(&root);
+                match result {
+                    Ok(path) => {
+                        app.toast(format!("Mounted {label}"));
+                        app.sidebar.refresh_drives_now();
+                        app.navigate(path);
+                    }
+                    Err(e) => app.toast_err(format!("Could not mount {label}: {e}")),
                 }
-                Err(e) => app.toast_err(format!("Could not unmount {label}: {e}")),
-            },
-            DriveOpResult::Mounted { label, result } => match result {
-                Ok(path) => {
-                    app.toast(format!("Mounted {label}"));
-                    app.sidebar.refresh_drives_now();
-                    app.navigate(path);
-                }
-                Err(e) => app.toast_err(format!("Could not mount {label}: {e}")),
-            },
+            }
         }
     }
 }
