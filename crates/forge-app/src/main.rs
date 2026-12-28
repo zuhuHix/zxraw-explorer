@@ -161,6 +161,7 @@ fn read_launch() -> Option<instance::Launch> {
 }
 
 fn main() -> eframe::Result {
+    startup::init_timing();
     if let Some(argument) = std::env::args_os().nth(1)
         && let Some(result) = run_switch(&argument)
     {
@@ -306,7 +307,7 @@ fn main() -> eframe::Result {
     .then(|| paths.data.join("eframe.ron"));
     // Taken when the app is created, so a retry can tell whether the app started.
     let app_args = std::rc::Rc::new(std::cell::RefCell::new(Some((paths, pending_crash))));
-    let run = |dx12_only: bool| {
+    let run = |preferred_backend: Option<eframe::wgpu::Backends>| {
     // winit's X11 backend under Wayland, for drag and drop (see `xwayland`). Applied in the event
     // loop builder below. Read here, so a setting change takes effect at the next start.
     let use_x11 = xwayland::wanted(startup.use_xwayland);
@@ -347,16 +348,19 @@ fn main() -> eframe::Result {
                     builder
                 }
             })),
-            // DX12 alone skips loading the other drivers at startup. See `startup::wgpu_options`.
-            wgpu_options: startup::wgpu_options(dx12_only),
+            // Narrowed platform backend skips loading unused drivers at startup.
+            // See `startup::wgpu_options_for`.
+            wgpu_options: startup::wgpu_options_for(preferred_backend),
             ..Default::default()
         };
         let app_args = app_args.clone();
         let inbox = inbox.clone();
+        startup::mark_timing("before_run_native");
         eframe::run_native(
             "ZXraw Explorer",
             options,
             Box::new(move |cc| {
+                startup::mark_timing("app_new_start");
                 // Maximizes the hidden window while it is cloaked. See `startup::maximize_hidden`.
                 if maximize.load(std::sync::atomic::Ordering::Relaxed) {
                     startup::maximize_hidden(cc);
@@ -372,19 +376,24 @@ fn main() -> eframe::Result {
                     instance::attach(cc, inbox, hidden);
                 }
                 app.instance = inbox.clone();
+                startup::mark_timing("app_new_end");
                 Ok(Box::new(app))
             }),
         )
     };
-    let dx12_only = startup::dx12_only_by_default();
-    let mut result = run(dx12_only);
-    if startup::retry_with_default_backends(dx12_only, app_args.borrow().is_none(), &result) {
+    let preferred_backend = startup::preferred_backend_by_default();
+    let mut result = run(preferred_backend);
+    if startup::retry_with_default_backends(
+        preferred_backend.is_some(),
+        app_args.borrow().is_none(),
+        &result,
+    ) {
         if let Err(error) = &result {
             tracing::warn!(
-                "DX12 graphics setup failed ({error}); retrying with the default graphics backends"
+                "preferred graphics backend setup failed ({error}); retrying with the default graphics backends"
             );
         }
-        result = run(false);
+        result = run(None);
     }
     // "Restart now" after an update: the new copy starts once this window has closed, its
     // settings are saved and its single-instance pipe is gone, so it opens its own window.

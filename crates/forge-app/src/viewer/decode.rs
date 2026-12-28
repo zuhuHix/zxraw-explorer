@@ -6,7 +6,7 @@
 //!
 //! EXIF orientation is applied to the decoded pixels only (never written back).
 
-use std::io::Read;
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use forge_core::model::{MediaKind, ext_of, media_kind_for_ext};
@@ -136,16 +136,7 @@ pub fn estimated_input_bytes(path: &Path, video_edge: u32) -> u64 {
 
 /// Makes a Quick tier from an already decoded Screen tier without cloning the Screen pixels.
 pub fn quick_from_screen(screen: &Decoded, max_edge: u32) -> Decoded {
-    let (w, h) = screen.rgba.dimensions();
-    let long = w.max(h);
-    let rgba = if long <= max_edge {
-        screen.rgba.clone()
-    } else {
-        let scale = max_edge as f64 / long as f64;
-        let tw = ((w as f64 * scale).round() as u32).clamp(1, max_edge);
-        let th = ((h as f64 * scale).round() as u32).clamp(1, max_edge);
-        image::imageops::resize(&screen.rgba, tw, th, image::imageops::FilterType::Triangle)
-    };
+    let rgba = forge_media::thumbs::fit_rgba(&screen.rgba, max_edge);
     Decoded {
         rgba,
         natural: screen.natural,
@@ -201,6 +192,38 @@ fn orient(img: &mut DynamicImage, o: u8) {
     }
 }
 
+fn orient_rgba(rgba: RgbaImage, o: u8) -> RgbaImage {
+    if o == 1 {
+        return rgba;
+    }
+    let mut img = DynamicImage::ImageRgba8(rgba);
+    orient(&mut img, o);
+    img.into_rgba8()
+}
+
+fn jpeg_exif_orientation(bytes: &[u8]) -> u8 {
+    let prefix = &bytes[..bytes.len().min(256 * 1024)];
+    let mut reader = exif::Reader::new();
+    reader.continue_on_error(true);
+    let parsed = reader
+        .read_from_container(&mut Cursor::new(prefix))
+        .or_else(|e| e.distill_partial_result(|_| {}))
+        .ok();
+    parsed
+        .and_then(|e| e.get_field(exif::Tag::Orientation, exif::In::PRIMARY).cloned())
+        .and_then(|f| f.value.get_uint(0))
+        .filter(|o| (1..=8).contains(o))
+        .unwrap_or(1) as u8
+}
+
+fn oriented_natural(w: u32, h: u32, o: u8) -> [u32; 2] {
+    if (5..=8).contains(&o) {
+        [h, w]
+    } else {
+        [w, h]
+    }
+}
+
 /// Decodes `path`, downscaled so the long edge is ≤ `max_edge` (`None` = full size).
 pub fn decode(
     path: &Path,
@@ -221,25 +244,43 @@ pub fn decode(
         });
     }
 
-    let mut head = [0u8; 128];
-    let n = {
-        let mut f = std::fs::File::open(path).map_err(|e| DecodeError::Failed(e.to_string()))?;
-        let mut n = 0;
-        while n < head.len() {
-            match f.read(&mut head[n..]) {
-                Ok(0) => break,
-                Ok(k) => n += k,
-                Err(e) => return Err(DecodeError::Failed(e.to_string())),
-            }
-        }
-        n
-    };
-    if n == 0 {
+    let mut file = std::fs::File::open(path).map_err(|e| DecodeError::Failed(e.to_string()))?;
+    let mut head = Vec::with_capacity(128);
+    (&mut file)
+        .take(128)
+        .read_to_end(&mut head)
+        .map_err(|e| DecodeError::Failed(e.to_string()))?;
+    if head.is_empty() {
         return Err(DecodeError::Failed("empty file".into()));
     }
-    let fmt = detect_format(&head[..n], &ext_of(path));
-    let (mut img, o) = match fmt {
+    let fmt = detect_format(&head, &ext_of(path));
+    match fmt {
+        ImageFormat::Jpeg => {
+            if let Ok(md) = file.metadata() {
+                let remaining = (md.len() as usize).saturating_sub(head.len());
+                if remaining as u64 > limits.max_alloc_bytes {
+                    return Err(DecodeError::Failed(
+                        "image exceeds the decode memory limit".into(),
+                    ));
+                }
+                head.reserve(remaining);
+            }
+            file.read_to_end(&mut head)
+                .map_err(|e| DecodeError::Failed(e.to_string()))?;
+            check(cancel)?;
+            let o = jpeg_exif_orientation(&head);
+            let (rgba, orig_w, orig_h) =
+                forge_media::thumbs::decode_jpeg_scaled(&head, max_edge, limits)?;
+            check(cancel)?;
+            let rgba = orient_rgba(rgba, o);
+            return Ok(Decoded {
+                rgba,
+                natural: oriented_natural(orig_w, orig_h, o),
+                video: false,
+            });
+        }
         f if f.is_raw() => {
+            drop(file);
             let pick = match max_edge {
                 Some(e) => PreviewPick::AtLeast(e),
                 None => PreviewPick::Largest,
@@ -247,12 +288,19 @@ pub fn decode(
             let p = extract_preview(path, pick)?;
             check(cancel)?;
             check_pixels(p.width, p.height, limits)?;
-            let mut r = ImageReader::new(std::io::Cursor::new(p.jpeg));
-            r.set_format(image::ImageFormat::Jpeg);
-            let (img, _) = decode_reader(r, limits)?;
-            (img, p.orientation.clamp(1, 8) as u8)
+            let o = p.orientation.clamp(1, 8) as u8;
+            let (rgba, orig_w, orig_h) =
+                forge_media::thumbs::decode_jpeg_scaled(&p.jpeg, max_edge, limits)?;
+            check(cancel)?;
+            let rgba = orient_rgba(rgba, o);
+            return Ok(Decoded {
+                rgba,
+                natural: oriented_natural(orig_w, orig_h, o),
+                video: false,
+            });
         }
         ImageFormat::Heif => {
+            drop(file);
             let (width, height) = forge_media::wic::source_dimensions(path)?;
             check_pixels(width, height, limits)?;
             let rgba = match max_edge {
@@ -266,17 +314,18 @@ pub fn decode(
                 video: false,
             });
         }
-        _ => {
-            let r = ImageReader::open(path)
-                .map_err(|e| DecodeError::Failed(e.to_string()))?
-                .with_guessed_format()
-                .map_err(|e| DecodeError::Failed(e.to_string()))?;
-            if r.format().is_none() {
-                return Err(DecodeError::Unsupported("unrecognised image format".into()));
-            }
-            decode_reader(r, limits)?
-        }
-    };
+        _ => {}
+    }
+
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| DecodeError::Failed(e.to_string()))?;
+    let r = ImageReader::new(BufReader::new(file))
+        .with_guessed_format()
+        .map_err(|e| DecodeError::Failed(e.to_string()))?;
+    if r.format().is_none() {
+        return Err(DecodeError::Unsupported("unrecognised image format".into()));
+    }
+    let (mut img, o) = decode_reader(r, limits)?;
     check(cancel)?;
     orient(&mut img, o);
     let natural = [img.width(), img.height()];
@@ -438,5 +487,44 @@ mod tests {
             other => panic!("expected a decode-limit failure, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jpeg_scaled_decode_preserves_exif_orientation_and_natural_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = image::RgbImage::from_fn(600, 400, |x, y| {
+            image::Rgb([(x % 255) as u8, (y % 255) as u8, 80])
+        });
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85)
+            .encode(img.as_raw(), 600, 400, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        // Minimal little-endian TIFF with EXIF Orientation = 6 (90 deg CW).
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II*\0");
+        tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset
+        tiff.extend_from_slice(&1u16.to_le_bytes()); // 1 entry
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation
+        tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        tiff.extend_from_slice(&1u32.to_le_bytes()); // count
+        tiff.extend_from_slice(&6u16.to_le_bytes()); // value = 6
+        tiff.extend_from_slice(&0u16.to_le_bytes()); // pad
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+        let mut payload = b"Exif\0\0".to_vec();
+        payload.extend_from_slice(&tiff);
+        let seg_len = (payload.len() + 2) as u16;
+        let mut oriented = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        oriented.extend_from_slice(&seg_len.to_be_bytes());
+        oriented.extend_from_slice(&payload);
+        oriented.extend_from_slice(&jpeg[2..]);
+
+        let p = dir.path().join("rot6.jpg");
+        std::fs::write(&p, oriented).unwrap();
+        let ff = FfTools::default();
+        let c = CancelToken::new();
+        let l = DecodeLimits::default();
+        let d = decode(&p, Some(200), &l, &ff, &c).unwrap();
+        assert_eq!(d.natural, [400, 600]);
+        assert_eq!(d.rgba.dimensions(), (133, 200));
     }
 }

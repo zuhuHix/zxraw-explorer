@@ -85,6 +85,18 @@ pub fn extract_preview(path: &Path, pick: PreviewPick) -> Result<RawPreview> {
     extract(&mut src, pick)
 }
 
+/// Extracts an embedded JPEG preview using an already-opened file and any leading bytes
+/// already read from offset 0 (avoids a second `File::open`).
+pub(crate) fn extract_preview_from_file(
+    file: std::fs::File,
+    path: &Path,
+    prefix: Vec<u8>,
+    pick: PreviewPick,
+) -> Result<RawPreview> {
+    let mut src = Src::from_file(file, path, prefix)?;
+    extract(&mut src, pick)
+}
+
 /// Same as [`extract_preview`] for an in-memory file.
 pub fn extract_preview_from_bytes(data: &[u8], pick: PreviewPick) -> Result<RawPreview> {
     let mut src = Src::mem(data);
@@ -175,8 +187,17 @@ fn validate(src: &mut Src, off: u64, len: u64, source: PreviewSource) -> Option<
     if !(MIN_JPEG_LEN..=MAX_JPEG_LEN).contains(&len) || off.checked_add(len)? > src.len() {
         return None;
     }
-    let head = src.read_at(off, len.min(512 * 1024)).ok()?;
-    let info = parse_jpeg_header(&head)?;
+    // Most embedded previews reach SOF+SOS within the first 16 KiB; only read 512 KiB when
+    // a large APP segment (ICC profile / extended XMP) pushes SOS further out.
+    let small_len = len.min(16 * 1024);
+    let head = src.read_at(off, small_len).ok()?;
+    let info = parse_jpeg_header(&head).or_else(|| {
+        if len <= small_len {
+            return None;
+        }
+        let bigger = src.read_at(off, len.min(512 * 1024)).ok()?;
+        parse_jpeg_header(&bigger)
+    })?;
     info.is_displayable().then_some(Candidate {
         off,
         len: Some(len),

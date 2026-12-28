@@ -20,10 +20,17 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use forge_win::MenuVerb;
 use forge_win::single_instance::{self as si, Handoff, Inbox, Startup};
+
+/// Tracks whether the attached window is hidden (automated test), running natively on
+/// Wayland, or needs a next-frame `Focus` after un-minimizing on X11.
+static WINDOW_HIDDEN: AtomicBool = AtomicBool::new(false);
+static WINDOW_WAYLAND: AtomicBool = AtomicBool::new(false);
+static FOCUS_FOLLOWUP: AtomicBool = AtomicBool::new(false);
 
 /// Forces a separate window; removed from the arguments before they are read as paths.
 pub const NEW_WINDOW: &str = "--new-window";
@@ -232,6 +239,11 @@ pub fn report_error(text: &str) {
 pub fn attach(cc: &eframe::CreationContext<'_>, inbox: &Inbox, hidden: bool) {
     let ctx = cc.egui_ctx.clone();
     inbox.set_waker(move || ctx.request_repaint());
+    WINDOW_HIDDEN.store(hidden, Ordering::Relaxed);
+    WINDOW_WAYLAND.store(
+        cfg!(target_os = "linux") && crate::startup::x11_window(cc).is_none(),
+        Ordering::Relaxed,
+    );
     if hidden {
         return;
     }
@@ -241,9 +253,36 @@ pub fn attach(cc: &eframe::CreationContext<'_>, inbox: &Inbox, hidden: bool) {
     }
 }
 
+/// Restores and raises the running window after a single-instance handoff (e.g. taskbar
+/// corner launch `zxraw ~`). On X11, un-minimizing clears `ICONIC_STATE` asynchronously on
+/// the WM, so a minimized window also schedules a follow-up `Focus` on the next frame.
+fn raise_window(ctx: &egui::Context, is_wayland: bool) {
+    let was_minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    if is_wayland {
+        // winit's Wayland `focus_window()` is a no-op; `RequestUserAttention` triggers
+        // `xdg_activation_v1` so compositors raise or activate the existing window.
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+            egui::UserAttentionType::Informational,
+        ));
+    }
+    if was_minimized {
+        FOCUS_FOLLOWUP.store(true, Ordering::Relaxed);
+    }
+    ctx.request_repaint();
+}
+
 /// Runs this window's queued menu commands and opens or runs the launches other processes
 /// handed over since the last frame.
 pub fn tick(app: &mut crate::app::ZxrawApp, ctx: &egui::Context) {
+    if FOCUS_FOLLOWUP.swap(false, Ordering::Relaxed)
+        && !WINDOW_HIDDEN.load(Ordering::Relaxed)
+        && !app.testhook.active()
+    {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
     let queued = std::mem::take(&mut *QUEUED.lock().unwrap_or_else(|p| p.into_inner()));
     for (verb, paths) in queued {
         crate::shell_actions::run(app, ctx, verb, paths);
@@ -251,7 +290,11 @@ pub fn tick(app: &mut crate::app::ZxrawApp, ctx: &egui::Context) {
     let Some(inbox) = app.instance.clone() else {
         return;
     };
-    for Handoff { action, paths } in inbox.take_handoffs() {
+    let handoffs = inbox.take_handoffs();
+    if handoffs.is_empty() {
+        return;
+    }
+    for Handoff { action, paths } in handoffs {
         match action.as_deref().map(MenuVerb::from_name) {
             None => {
                 for path in paths {
@@ -261,6 +304,9 @@ pub fn tick(app: &mut crate::app::ZxrawApp, ctx: &egui::Context) {
             Some(Some(verb)) => crate::shell_actions::run(app, ctx, verb, paths),
             Some(None) => tracing::warn!("ignored an unknown action {action:?}"),
         }
+    }
+    if !WINDOW_HIDDEN.load(Ordering::Relaxed) && !app.testhook.active() {
+        raise_window(ctx, WINDOW_WAYLAND.load(Ordering::Relaxed));
     }
 }
 
@@ -311,5 +357,12 @@ mod tests {
             assert_eq!(tag(true), None);
             assert_eq!(tag(false).as_deref(), Some("instance-dev"));
         }
+    }
+
+    #[test]
+    fn raise_window_runs_cleanly_for_x11_and_wayland() {
+        let ctx = egui::Context::default();
+        raise_window(&ctx, false);
+        raise_window(&ctx, true);
     }
 }
