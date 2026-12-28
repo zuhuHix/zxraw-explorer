@@ -103,25 +103,32 @@ fn maximize_through_egui(cc: &eframe::CreationContext<'_>) {
         .send_viewport_cmd(egui::ViewportCommand::Maximized(true));
 }
 
+/// Sentinel set when relaunching after a narrowed single-backend wgpu setup fails,
+/// avoiding winit's `EventLoopError::RecreationAttempt` in the same process.
+pub const WGPU_DEFAULT_ENV: &str = "ZXRAW_WGPU_DEFAULT";
+
 /// Platform-default single wgpu backend to skip multi-driver probing on cold starts.
-/// Returns `None` when `WGPU_BACKEND` is explicitly set so eframe honours the user's choice.
+/// Returns `None` when `WGPU_BACKEND` or [`WGPU_DEFAULT_ENV`] is set so eframe uses its
+/// default backends.
 ///
-/// - Windows: DX12 (hardware adapter preferred, WARP fallback, retry with defaults on error).
-/// - Linux: Vulkan on real displays (skips GL/EGL probing; falls back to eframe's default
-///   backends via [`retry_with_default_backends`] if Vulkan is unavailable), and GL under
+/// - Windows: DX12 (hardware adapter preferred, WARP fallback, relaunch with defaults on error).
+/// - Linux: Vulkan on real displays (skips GL/EGL probing; relaunches with eframe's default
+///   backends via [`relaunch_with_default_backends`] if Vulkan is unavailable), and GL under
 ///   headless `Xvfb` (`ZXRAW_PRIVATE_DISPLAY`) where DRI3/Vulkan surfaces are absent.
 pub fn preferred_backend_by_default() -> Option<Backends> {
     preferred_backend_with_env(
         std::env::var_os("WGPU_BACKEND").as_deref(),
+        std::env::var_os(WGPU_DEFAULT_ENV).as_deref(),
         std::env::var_os("ZXRAW_PRIVATE_DISPLAY").is_some(),
     )
 }
 
 fn preferred_backend_with_env(
     wgpu_backend_env: Option<&std::ffi::OsStr>,
+    wgpu_default_env: Option<&std::ffi::OsStr>,
     private_display: bool,
 ) -> Option<Backends> {
-    if wgpu_backend_env.is_some() {
+    if wgpu_backend_env.is_some() || wgpu_default_env.is_some() {
         return None;
     }
     if cfg!(windows) {
@@ -134,6 +141,29 @@ fn preferred_backend_with_env(
         })
     } else {
         None
+    }
+}
+
+/// Relaunches the current executable with [`WGPU_DEFAULT_ENV`] set so winit gets a fresh
+/// event loop instead of failing with `EventLoopError::RecreationAttempt`.
+///
+/// Call only after releasing the single-instance lock/socket. On Unix this replaces the
+/// current process via `exec` (never returning on success); on Windows it spawns and waits
+/// for the child and returns its exit code.
+pub fn relaunch_with_default_backends() -> std::io::Result<i32> {
+    let exe = std::env::current_exe()?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(std::env::args_os().skip(1))
+        .env(WGPU_DEFAULT_ENV, "1");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(cmd.exec())
+    }
+    #[cfg(not(unix))]
+    {
+        let status = cmd.status()?;
+        Ok(status.code().unwrap_or(1))
     }
 }
 
@@ -231,16 +261,29 @@ mod tests {
     #[test]
     fn preferred_backend_respects_env_and_platform_default() {
         assert_eq!(
-            preferred_backend_with_env(Some(std::ffi::OsStr::new("gl")), false),
+            preferred_backend_with_env(Some(std::ffi::OsStr::new("gl")), None, false),
+            None
+        );
+        assert_eq!(
+            preferred_backend_with_env(None, Some(std::ffi::OsStr::new("1")), false),
             None
         );
         #[cfg(target_os = "linux")]
         {
-            assert_eq!(preferred_backend_with_env(None, false), Some(Backends::VULKAN));
-            assert_eq!(preferred_backend_with_env(None, true), Some(Backends::GL));
+            assert_eq!(
+                preferred_backend_with_env(None, None, false),
+                Some(Backends::VULKAN)
+            );
+            assert_eq!(
+                preferred_backend_with_env(None, None, true),
+                Some(Backends::GL)
+            );
         }
         #[cfg(windows)]
-        assert_eq!(preferred_backend_with_env(None, false), Some(Backends::DX12));
+        assert_eq!(
+            preferred_backend_with_env(None, None, false),
+            Some(Backends::DX12)
+        );
     }
 
     fn no_surface_formats() -> eframe::Result {

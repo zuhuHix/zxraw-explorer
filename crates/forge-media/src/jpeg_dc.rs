@@ -56,6 +56,10 @@ impl HuffTable {
         let mut idx: usize = 0;
         for len in 1..=16usize {
             let count = bits[len - 1] as usize;
+            let max_for_len = 1i32 << len;
+            if code.checked_add(count as i32).is_none_or(|c| c > max_for_len) {
+                return None;
+            }
             if count > 0 {
                 valoffset[len] = idx as i32 - code;
                 for _ in 0..count {
@@ -63,7 +67,10 @@ impl HuffTable {
                     if len <= LUT_BITS as usize {
                         let shift = LUT_BITS as usize - len;
                         let start = (code as usize) << shift;
-                        let end = start + (1usize << shift);
+                        let end = start.checked_add(1usize << shift)?;
+                        if start >= LUT_SIZE || end > LUT_SIZE {
+                            return None;
+                        }
                         let dc_entry = DcLutEntry {
                             code_len: len as u8,
                             ssss: sym,
@@ -81,9 +88,13 @@ impl HuffTable {
                         } else {
                             let run = sym >> 4;
                             let ssss = sym & 0x0F;
-                            AcSkipEntry {
-                                total_bits: (len as u8) + ssss,
-                                k_inc: run + 1,
+                            if ssss == 0 || ssss > 10 {
+                                AcSkipEntry::default()
+                            } else {
+                                AcSkipEntry {
+                                    total_bits: (len as u8) + ssss,
+                                    k_inc: run + 1,
+                                }
                             }
                         };
                         for slot in start..end {
@@ -310,7 +321,7 @@ impl<'a> BitReader<'a> {
                 } else {
                     let run = (sym >> 4) as usize;
                     let ssss = (sym & 0x0F) as u32;
-                    if ssss > 11 {
+                    if ssss == 0 || ssss > 10 {
                         return None;
                     }
                     if self.nbits < ssss {
@@ -376,18 +387,18 @@ fn be16(d: &[u8], o: usize) -> Option<u16> {
 }
 
 #[inline(always)]
-fn clamp_u8(v: i32) -> u8 {
+fn clamp_u8_i64(v: i64) -> u8 {
     v.clamp(0, 255) as u8
 }
 
 #[inline(always)]
 fn ycbcr_to_rgba(y_dc: i32, cb_dc: i32, cr_dc: i32, qy: i32, qcb: i32, qcr: i32) -> [u8; 4] {
-    let y = ((y_dc * qy + 4) >> 3) + 128;
-    let cb = (cb_dc * qcb + 4) >> 3;
-    let cr = (cr_dc * qcr + 4) >> 3;
-    let r = clamp_u8(y + ((91_881 * cr + 32_768) >> 16));
-    let g = clamp_u8(y - ((22_554 * cb + 46_802 * cr + 32_768) >> 16));
-    let b = clamp_u8(y + ((116_130 * cb + 32_768) >> 16));
+    let y = ((i64::from(y_dc) * i64::from(qy) + 4) >> 3) + 128;
+    let cb = (i64::from(cb_dc) * i64::from(qcb) + 4) >> 3;
+    let cr = (i64::from(cr_dc) * i64::from(qcr) + 4) >> 3;
+    let r = clamp_u8_i64(y + ((91_881 * cr + 32_768) >> 16));
+    let g = clamp_u8_i64(y - ((22_554 * cb + 46_802 * cr + 32_768) >> 16));
+    let b = clamp_u8_i64(y + ((116_130 * cb + 32_768) >> 16));
     [r, g, b, 255]
 }
 
@@ -540,29 +551,18 @@ pub(crate) fn decode_dc_eighth(bytes: &[u8]) -> Option<(RgbaImage, u32, u32)> {
                 return None;
             }
             0xDB => {
-                // DQT
+                // DQT (baseline 8-bit requires pq == 0)
                 let mut o = 0usize;
                 while o < seg.len() {
                     let pq_tq = seg[o];
                     o += 1;
                     let pq = pq_tq >> 4;
                     let tq = (pq_tq & 0x0F) as usize;
-                    if tq > 3 || pq > 1 {
+                    if tq > 3 || pq != 0 || o + 64 > seg.len() {
                         return None;
                     }
-                    if pq == 0 {
-                        if o + 64 > seg.len() {
-                            return None;
-                        }
-                        q_dc[tq] = seg[o] as i32;
-                        o += 64;
-                    } else {
-                        if o + 128 > seg.len() {
-                            return None;
-                        }
-                        q_dc[tq] = be16(seg, o)? as i32;
-                        o += 128;
-                    }
+                    q_dc[tq] = seg[o] as i32;
+                    o += 64;
                     q_present[tq] = true;
                 }
             }
@@ -651,9 +651,9 @@ fn decode_scan(
         let total_mcus = (out_w as u64) * (out_h as u64);
         for mcu in 0..total_mcus {
             let diff = br.decode_dc(dc_t)?;
-            pred += diff;
+            pred = pred.checked_add(diff)?;
             br.skip_ac(ac_t)?;
-            let v = clamp_u8(((pred * qy + 4) >> 3) + 128);
+            let v = clamp_u8_i64(((i64::from(pred) * i64::from(qy) + 4) >> 3) + 128);
             let o = (mcu as usize) * 4;
             out[o..o + 4].copy_from_slice(&[v, v, v, 255]);
             if restart_interval > 0 {
@@ -706,11 +706,11 @@ fn decode_scan(
             for my in 0..mcus_y as usize {
                 let row = &mut out[my * row_stride..(my + 1) * row_stride];
                 for mx in 0..mcus_x as usize {
-                    pred_y += br.decode_dc(y_dc_t)?;
+                    pred_y = pred_y.checked_add(br.decode_dc(y_dc_t)?)?;
                     br.skip_ac(y_ac_t)?;
-                    pred_cb += br.decode_dc(cb_dc_t)?;
+                    pred_cb = pred_cb.checked_add(br.decode_dc(cb_dc_t)?)?;
                     br.skip_ac(cb_ac_t)?;
-                    pred_cr += br.decode_dc(cr_dc_t)?;
+                    pred_cr = pred_cr.checked_add(br.decode_dc(cr_dc_t)?)?;
                     br.skip_ac(cr_ac_t)?;
                     let px = ycbcr_to_rgba(pred_y, pred_cb, pred_cr, qy, qcb, qcr);
                     let o = mx * 4;
@@ -737,21 +737,21 @@ fn decode_scan(
                 for mx in 0..mcus_x {
                     let x0 = (mx * 2) as usize;
                     let x1 = x0 + 1;
-                    pred_y += br.decode_dc(y_dc_t)?;
+                    pred_y = pred_y.checked_add(br.decode_dc(y_dc_t)?)?;
                     let y00 = pred_y;
                     br.skip_ac(y_ac_t)?;
-                    pred_y += br.decode_dc(y_dc_t)?;
+                    pred_y = pred_y.checked_add(br.decode_dc(y_dc_t)?)?;
                     let y10 = pred_y;
                     br.skip_ac(y_ac_t)?;
-                    pred_y += br.decode_dc(y_dc_t)?;
+                    pred_y = pred_y.checked_add(br.decode_dc(y_dc_t)?)?;
                     let y01 = pred_y;
                     br.skip_ac(y_ac_t)?;
-                    pred_y += br.decode_dc(y_dc_t)?;
+                    pred_y = pred_y.checked_add(br.decode_dc(y_dc_t)?)?;
                     let y11 = pred_y;
                     br.skip_ac(y_ac_t)?;
-                    pred_cb += br.decode_dc(cb_dc_t)?;
+                    pred_cb = pred_cb.checked_add(br.decode_dc(cb_dc_t)?)?;
                     br.skip_ac(cb_ac_t)?;
-                    pred_cr += br.decode_dc(cr_dc_t)?;
+                    pred_cr = pred_cr.checked_add(br.decode_dc(cr_dc_t)?)?;
                     br.skip_ac(cr_ac_t)?;
 
                     let r0 = y0 * row_stride;
@@ -793,15 +793,15 @@ fn decode_scan(
                 for mx in 0..mcus_x {
                     let x0 = (mx * 2) as usize;
                     let x1 = x0 + 1;
-                    pred_y += br.decode_dc(y_dc_t)?;
+                    pred_y = pred_y.checked_add(br.decode_dc(y_dc_t)?)?;
                     let y00 = pred_y;
                     br.skip_ac(y_ac_t)?;
-                    pred_y += br.decode_dc(y_dc_t)?;
+                    pred_y = pred_y.checked_add(br.decode_dc(y_dc_t)?)?;
                     let y10 = pred_y;
                     br.skip_ac(y_ac_t)?;
-                    pred_cb += br.decode_dc(cb_dc_t)?;
+                    pred_cb = pred_cb.checked_add(br.decode_dc(cb_dc_t)?)?;
                     br.skip_ac(cb_ac_t)?;
-                    pred_cr += br.decode_dc(cr_dc_t)?;
+                    pred_cr = pred_cr.checked_add(br.decode_dc(cr_dc_t)?)?;
                     br.skip_ac(cr_ac_t)?;
 
                     out[r0 + x0 * 4..r0 + x0 * 4 + 4]
@@ -831,15 +831,15 @@ fn decode_scan(
                 let y0 = (my * 2) as usize;
                 let y1 = y0 + 1;
                 for mx in 0..mcus_x as usize {
-                    pred_y += br.decode_dc(y_dc_t)?;
+                    pred_y = pred_y.checked_add(br.decode_dc(y_dc_t)?)?;
                     let y00 = pred_y;
                     br.skip_ac(y_ac_t)?;
-                    pred_y += br.decode_dc(y_dc_t)?;
+                    pred_y = pred_y.checked_add(br.decode_dc(y_dc_t)?)?;
                     let y01 = pred_y;
                     br.skip_ac(y_ac_t)?;
-                    pred_cb += br.decode_dc(cb_dc_t)?;
+                    pred_cb = pred_cb.checked_add(br.decode_dc(cb_dc_t)?)?;
                     br.skip_ac(cb_ac_t)?;
-                    pred_cr += br.decode_dc(cr_dc_t)?;
+                    pred_cr = pred_cr.checked_add(br.decode_dc(cr_dc_t)?)?;
                     br.skip_ac(cr_ac_t)?;
 
                     let r0 = y0 * row_stride;
@@ -911,5 +911,51 @@ mod tests {
 
         assert!(decode_dc_eighth(&jpeg[..jpeg.len() / 2]).is_none());
         assert!(decode_dc_eighth(b"not a jpeg").is_none());
+    }
+
+    #[test]
+    fn oversubscribed_dht_returns_none_without_panicking() {
+        // Three 1-bit codes violate Kraft's inequality (3/2 > 1).
+        let mut bits = [0u8; 16];
+        bits[0] = 3;
+        assert!(HuffTable::build(&bits, vec![0, 1, 2]).is_none());
+
+        // Oversubscribed at length 11 (past 1<<11 = 2048).
+        let mut bits = [0u8; 16];
+        bits[0] = 1;
+        bits[1] = 2; // 1/2 + 2/4 = 1.0, already full
+        bits[2] = 1; // oversubscribes
+        assert!(HuffTable::build(&bits, vec![0, 1, 2, 3]).is_none());
+    }
+
+    #[test]
+    fn rejects_16bit_dqt_and_handles_extreme_dc_without_overflow() {
+        // Minimal JPEG header with a 16-bit DQT (pq = 1, tq = 0 -> 0x10).
+        let mut d = vec![0xFF, 0xD8, 0xFF, 0xDB];
+        let seg_len = (2 + 1 + 128) as u16;
+        d.extend_from_slice(&seg_len.to_be_bytes());
+        d.push(0x10);
+        d.extend_from_slice(&[0u8; 128]);
+        assert!(decode_dc_eighth(&d).is_none());
+
+        // Extreme i32 DC / quantization inputs must saturate cleanly without wrapping.
+        let px = ycbcr_to_rgba(i32::MAX, i32::MIN, i32::MAX, 255, 255, 255);
+        assert_eq!(px[3], 255);
+        let px2 = ycbcr_to_rgba(i32::MIN, i32::MAX, i32::MIN, 255, 255, 255);
+        assert_eq!(px2[3], 255);
+    }
+
+    #[test]
+    fn invalid_ac_symbol_in_lut_falls_through_to_reject() {
+        // Build a valid 1-symbol AC table containing invalid symbol 0x10 (run=1, ssss=0)
+        // and another containing 0x0B (ssss=11 > 10 for baseline AC).
+        let mut bits = [0u8; 16];
+        bits[0] = 2;
+        let tbl = HuffTable::build(&bits, vec![0x10, 0x0B]).unwrap();
+        // Both LUT entries must stay at total_bits == 0 so skip_ac rejects them in slow path.
+        assert!(tbl.ac_lut.iter().all(|e| e.total_bits == 0));
+        let data = [0x00u8, 0xFF, 0xD9];
+        let mut br = BitReader::new(&data, 0);
+        assert!(br.skip_ac(&tbl).is_none());
     }
 }

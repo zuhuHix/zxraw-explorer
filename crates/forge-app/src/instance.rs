@@ -259,7 +259,10 @@ pub fn attach(cc: &eframe::CreationContext<'_>, inbox: &Inbox, hidden: bool) {
 fn raise_window(ctx: &egui::Context, is_wayland: bool) {
     let was_minimized = ctx.input(|i| i.viewport().minimized == Some(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    if was_minimized {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        FOCUS_FOLLOWUP.store(true, Ordering::Relaxed);
+    }
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     if is_wayland {
         // winit's Wayland `focus_window()` is a no-op; `RequestUserAttention` triggers
@@ -267,9 +270,6 @@ fn raise_window(ctx: &egui::Context, is_wayland: bool) {
         ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
             egui::UserAttentionType::Informational,
         ));
-    }
-    if was_minimized {
-        FOCUS_FOLLOWUP.store(true, Ordering::Relaxed);
     }
     ctx.request_repaint();
 }

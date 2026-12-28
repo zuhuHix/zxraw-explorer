@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use forge_core::model::{MediaKind, ext_of, media_kind_for_ext};
@@ -257,19 +257,11 @@ struct GenState {
     token: CancelToken,
 }
 
-enum CacheWriteMsg {
-    Store {
-        key: CacheKey,
-        img: Arc<ThumbImage>,
-    },
-    Flush(Sender<()>),
-}
-
 struct Inner {
     cfg: ThumbConfig,
     ff: OnceLock<FfTools>,
     tx: Sender<ThumbResult>,
-    cache_tx: Mutex<Option<Sender<CacheWriteMsg>>>,
+    shard_dirs: [AtomicBool; 256],
     mem: Mutex<MemCache>,
     inflight: Mutex<HashMap<(PathBuf, u32), u64>>,
     gen_state: Mutex<GenState>,
@@ -318,24 +310,10 @@ fn pool_for(is_video: bool, network: bool) -> Pool {
 pub struct ThumbnailService {
     inner: Arc<Inner>,
     rx: Receiver<ThumbResult>,
-    image_pool: Option<WorkerPool>,
+    image_pool: WorkerPool,
     /// Image and video thumbnails of files on network locations (see `forge_core::netpolicy`).
-    network_pool: Option<WorkerPool>,
-    video_pool: Option<WorkerPool>,
-    cache_writer: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Drop for ThumbnailService {
-    fn drop(&mut self) {
-        // Stop worker pools first so no worker enqueues cache writes after we close the writer.
-        self.image_pool.take();
-        self.network_pool.take();
-        self.video_pool.take();
-        self.inner.cache_tx.lock().take();
-        if let Some(writer) = self.cache_writer.take() {
-            let _ = writer.join();
-        }
-    }
+    network_pool: WorkerPool,
+    video_pool: WorkerPool,
 }
 
 impl ThumbnailService {
@@ -345,17 +323,6 @@ impl ThumbnailService {
         if let Some(tools) = cfg.ff_tools.clone() {
             let _ = ff.set(tools);
         }
-        let (cache_tx, cache_writer) = if let Some(dir) = cfg.cache_dir.clone() {
-            let quality = cfg.jpeg_quality;
-            let (ctx, crx) = bounded::<CacheWriteMsg>(512);
-            let handle = std::thread::Builder::new()
-                .name("thumb-cache-writer".into())
-                .spawn(move || cache_writer_loop(dir, quality, crx))
-                .ok();
-            (Some(ctx), handle)
-        } else {
-            (None, None)
-        };
         let image_pool = WorkerPool::new("thumb-image", cfg.image_threads, cfg.queue_capacity);
         let network_pool = WorkerPool::new(
             "thumb-network",
@@ -376,7 +343,7 @@ impl ThumbnailService {
             ff,
             cfg,
             tx,
-            cache_tx: Mutex::new(cache_tx),
+            shard_dirs: std::array::from_fn(|_| AtomicBool::new(false)),
             inflight: Mutex::new(HashMap::new()),
             gen_state: Mutex::new(GenState {
                 current: 0,
@@ -391,10 +358,9 @@ impl ThumbnailService {
         Self {
             inner,
             rx,
-            image_pool: Some(image_pool),
-            network_pool: Some(network_pool),
-            video_pool: Some(video_pool),
-            cache_writer,
+            image_pool,
+            network_pool,
+            video_pool,
         }
     }
 
@@ -426,9 +392,9 @@ impl ThumbnailService {
                 drained += 1;
             }
         }
-        let n = self.image_pool.as_ref().map_or(0, WorkerPool::clear_queue)
-            + self.network_pool.as_ref().map_or(0, WorkerPool::clear_queue)
-            + self.video_pool.as_ref().map_or(0, WorkerPool::clear_queue);
+        let n = self.image_pool.clear_queue()
+            + self.network_pool.clear_queue()
+            + self.video_pool.clear_queue();
         self.inner
             .cancelled
             .fetch_add(n as u64 + drained, Ordering::Relaxed);
@@ -478,12 +444,9 @@ impl ThumbnailService {
         };
         let is_video = media_kind_for_ext(&ext_of(&req.path)) == MediaKind::Video;
         let pool = match pool_for(is_video, is_network_path(&req.path)) {
-            Pool::Network => self.network_pool.as_ref(),
-            Pool::Video => self.video_pool.as_ref(),
-            Pool::Image => self.image_pool.as_ref(),
-        };
-        let Some(pool) = pool else {
-            return RequestStatus::Stale;
+            Pool::Network => &self.network_pool,
+            Pool::Video => &self.video_pool,
+            Pool::Image => &self.image_pool,
         };
         let inner = self.inner.clone();
         let priority = req.priority;
@@ -514,9 +477,7 @@ impl ThumbnailService {
     }
 
     pub fn is_idle(&self) -> bool {
-        self.image_pool.as_ref().is_none_or(WorkerPool::is_idle)
-            && self.network_pool.as_ref().is_none_or(WorkerPool::is_idle)
-            && self.video_pool.as_ref().is_none_or(WorkerPool::is_idle)
+        self.image_pool.is_idle() && self.network_pool.is_idle() && self.video_pool.is_idle()
     }
 
     pub fn clear_memory(&self) {
@@ -534,21 +495,9 @@ impl ThumbnailService {
         self.inner.ff.get().is_some()
     }
 
-    /// Waits for queued asynchronous disk-cache writes to finish.
-    pub fn flush_disk_cache(&self) {
-        let tx = self.inner.cache_tx.lock().clone();
-        if let Some(tx) = tx {
-            let (done_tx, done_rx) = bounded(1);
-            if tx.send(CacheWriteMsg::Flush(done_tx)).is_ok() {
-                let _ = done_rx.recv();
-            }
-        }
-    }
-
     /// Deletes the oldest cache files until the disk cache is ≤ `max_bytes`.
     /// Returns (files removed, bytes now used).
     pub fn prune_disk_cache(&self, max_bytes: u64) -> std::io::Result<(usize, u64)> {
-        self.flush_disk_cache();
         match &self.inner.cfg.cache_dir {
             Some(d) => {
                 if !d.exists() {
@@ -557,22 +506,6 @@ impl ThumbnailService {
                 prune_cache_dir(d, max_bytes)
             }
             None => Ok((0, 0)),
-        }
-    }
-}
-
-fn cache_writer_loop(dir: PathBuf, quality: u8, rx: Receiver<CacheWriteMsg>) {
-    let shards: [AtomicBool; 256] = std::array::from_fn(|_| AtomicBool::new(false));
-    while let Ok(msg) = rx.recv() {
-        match msg {
-            CacheWriteMsg::Store { key, img } => {
-                if let Err(e) = store_cached_with_shards(&dir, &key, &img, quality, Some(&shards)) {
-                    tracing::debug!("thumbnail cache write failed: {e}");
-                }
-            }
-            CacheWriteMsg::Flush(done) => {
-                let _ = done.send(());
-            }
         }
     }
 }
@@ -595,10 +528,7 @@ impl Inner {
             self.cancelled.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let (res, to_cache) = match self.produce(&req, size, &token) {
-            Ok((img, cache_entry)) => (Ok(img), cache_entry),
-            Err(e) => (Err(e), None),
-        };
+        let res = self.produce(&req, size, &token);
         if matches!(res, Err(MediaError::Cancelled)) || self.is_stale(req.generation) {
             self.cancelled.fetch_add(1, Ordering::Relaxed);
             return;
@@ -613,12 +543,6 @@ impl Inner {
             generation: req.generation,
             image: res,
         });
-        if let Some((key, img)) = to_cache {
-            let tx = self.cache_tx.lock().clone();
-            if let Some(tx) = tx {
-                let _ = tx.send(CacheWriteMsg::Store { key, img });
-            }
-        }
     }
 
     fn produce(
@@ -626,7 +550,7 @@ impl Inner {
         req: &ThumbRequest,
         size: u32,
         token: &CancelToken,
-    ) -> Result<(Arc<ThumbImage>, Option<(CacheKey, Arc<ThumbImage>)>)> {
+    ) -> Result<Arc<ThumbImage>> {
         let (modified, file_size) = match (req.modified, req.file_size) {
             (Some(m), Some(s)) => (Some(m), s),
             _ => {
@@ -637,7 +561,7 @@ impl Inner {
         let key = cache_key(&req.path, file_size, modified, size);
         if let Some(img) = self.mem.lock().get(&key) {
             self.memory_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok((img, None));
+            return Ok(img);
         }
         if let Some(dir) = &self.cfg.cache_dir
             && let Some(img) = load_cached(dir, &key)
@@ -645,7 +569,7 @@ impl Inner {
             let img = Arc::new(img);
             self.disk_hits.fetch_add(1, Ordering::Relaxed);
             self.mem.lock().insert(key, img.clone());
-            return Ok((img, None));
+            return Ok(img);
         }
         if !forge_core::cloud::background_read_allowed(&req.path) {
             return Err(MediaError::OnlineOnly);
@@ -662,10 +586,20 @@ impl Inner {
             Some(token),
         )?;
         self.generated.fetch_add(1, Ordering::Relaxed);
+        if let Some(dir) = &self.cfg.cache_dir
+            && let Err(e) = store_cached_with_shards(
+                dir,
+                &key,
+                &img,
+                self.cfg.jpeg_quality,
+                Some(&self.shard_dirs),
+            )
+        {
+            tracing::debug!("thumbnail cache write failed: {e}");
+        }
         let img = Arc::new(img);
         self.mem.lock().insert(key, img.clone());
-        let to_cache = self.cfg.cache_dir.is_some().then(|| (key, img.clone()));
-        Ok((img, to_cache))
+        Ok(img)
     }
 }
 
@@ -1064,7 +998,7 @@ pub fn decode_jpeg_scaled(
     }
 
     // Tier 1: Linux runtime libturbojpeg.so.0 (SIMD Huffman + fractional IDCT straight to RGBA8).
-    if let Some(res) = turbojpeg_dl::decode_scaled_rgba(bytes, max_edge, limits) {
+    if let Some(res) = turbojpeg_dl::decode_scaled_rgba(bytes, max_edge, info.sof == 0xC0, limits) {
         let (img, orig_w, orig_h) = res?;
         let out = if (img.width(), img.height()) == (tw, th) {
             img
@@ -1102,39 +1036,40 @@ pub(crate) fn decode_jpeg_pure_rust(
         .jpeg_set_out_colorspace(out_cs);
     let mut dec = zune_jpeg::JpegDecoder::new_with_options(Cursor::new(bytes), opts);
     if dec.decode_headers().is_ok()
-        && let Some(buf_size) = dec.output_buffer_size()
-        && (buf_size as u64) <= limits.max_alloc_bytes
+        && let Some(info) = dec.info()
     {
-        if need_resize && buf_size <= MAX_ZUNE_SCRATCH {
-            let decoded = ZUNE_SCRATCH.with(|cell| {
-                let mut scratch = cell.borrow_mut();
-                if scratch.len() < buf_size {
-                    scratch.resize(buf_size, 0);
-                }
-                dec.decode_into(&mut scratch[..buf_size]).ok()?;
-                let info = dec.info()?;
-                resize_rgb8_to_rgba(
-                    &scratch[..buf_size],
-                    info.width as u32,
-                    info.height as u32,
-                    tw,
-                    th,
-                )
-            });
-            if let Some(rgba) = decoded {
-                return Ok((rgba, orig_w, orig_h));
-            }
-        } else if let Ok(pixels) = dec.decode()
-            && let Some(info) = dec.info()
+        check_pixels(info.width as u32, info.height as u32, limits)?;
+        if let Some(buf_size) = dec.output_buffer_size()
+            && (buf_size as u64) <= limits.max_alloc_bytes
         {
-            let (dw, dh) = (info.width as u32, info.height as u32);
-            let rgba = if need_resize {
-                resize_rgb8_to_rgba(&pixels, dw, dh, tw, th)
-            } else {
-                RgbaImage::from_raw(dw, dh, pixels)
-            };
-            if let Some(rgba) = rgba {
-                return Ok((rgba, orig_w, orig_h));
+            if need_resize && buf_size <= MAX_ZUNE_SCRATCH {
+                let decoded = ZUNE_SCRATCH.with(|cell| {
+                    let mut scratch = cell.borrow_mut();
+                    if scratch.len() < buf_size {
+                        scratch.resize(buf_size, 0);
+                    }
+                    dec.decode_into(&mut scratch[..buf_size]).ok()?;
+                    resize_rgb8_to_rgba(
+                        &scratch[..buf_size],
+                        info.width as u32,
+                        info.height as u32,
+                        tw,
+                        th,
+                    )
+                });
+                if let Some(rgba) = decoded {
+                    return Ok((rgba, orig_w, orig_h));
+                }
+            } else if let Ok(pixels) = dec.decode() {
+                let (dw, dh) = (info.width as u32, info.height as u32);
+                let rgba = if need_resize {
+                    resize_rgb8_to_rgba(&pixels, dw, dh, tw, th)
+                } else {
+                    RgbaImage::from_raw(dw, dh, pixels)
+                };
+                if let Some(rgba) = rgba {
+                    return Ok((rgba, orig_w, orig_h));
+                }
             }
         }
     }
@@ -1221,18 +1156,44 @@ pub fn generate_thumbnail(
             match thumb {
                 Some((img, _, _)) => (img, exif_orient.unwrap_or(1)),
                 None => {
+                    let cap = limits.max_alloc_bytes;
+                    let already = prefix.len() as u64;
+                    if already > cap {
+                        return Err(MediaError::corrupt("JPEG file exceeds memory limit"));
+                    }
+                    let max_rem = cap - already;
                     if let Ok(md) = file.metadata() {
-                        let remaining = (md.len() as usize).saturating_sub(prefix.len());
-                        if remaining as u64 > limits.max_alloc_bytes {
+                        let rem = md.len().saturating_sub(already);
+                        if rem > max_rem {
                             return Err(MediaError::corrupt("JPEG file exceeds memory limit"));
                         }
-                        prefix.reserve(remaining);
+                        if let Ok(reserve) = usize::try_from(rem)
+                            && prefix.try_reserve(reserve).is_err()
+                        {
+                            return Err(MediaError::corrupt("JPEG file exceeds memory limit"));
+                        }
                     }
-                    file.read_to_end(&mut prefix)
+                    (&mut file)
+                        .take(max_rem.saturating_add(1))
+                        .read_to_end(&mut prefix)
                         .map_err(|e| MediaError::io(path, e))?;
+                    if prefix.len() as u64 > cap {
+                        return Err(MediaError::corrupt("JPEG file exceeds memory limit"));
+                    }
                     check()?;
+                    let orient = exif_orient
+                        .or_else(|| {
+                            image_meta::jpeg_exif_from_prefix(&prefix)
+                                .and_then(|e| {
+                                    e.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+                                        .and_then(|f| f.value.get_uint(0))
+                                })
+                                .filter(|o| (1..=8).contains(o))
+                                .map(|o| o as u8)
+                        })
+                        .unwrap_or(1);
                     let (img, _, _) = decode_jpeg_scaled(&prefix, Some(size), limits)?;
-                    (img, exif_orient.unwrap_or(1))
+                    (img, orient)
                 }
             }
         }
@@ -1559,5 +1520,35 @@ mod tests {
         let status = svc.request(ThumbRequest::new("missing.jpg", 128).generation(1));
         assert_eq!(status, RequestStatus::Stale);
         assert_eq!(svc.current_generation(), 2);
+    }
+
+    #[test]
+    fn cache_write_is_enqueued_before_result_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let photo = dir.path().join("p.jpg");
+        let img = image::RgbImage::from_pixel(128, 128, image::Rgb([30, 90, 180]));
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85)
+            .encode(img.as_raw(), 128, 128, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        std::fs::write(&photo, jpeg).unwrap();
+
+        let svc = ThumbnailService::new(ThumbConfig {
+            cache_dir: Some(cache.clone()),
+            ff_tools: Some(FfTools::default()),
+            ..Default::default()
+        });
+        assert_eq!(svc.request(ThumbRequest::new(&photo, 64)), RequestStatus::Queued);
+        let res = svc
+            .results()
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        res.image.unwrap();
+
+        // Immediately pruning after receiving ThumbResult must observe the enqueued write.
+        let (removed, remaining) = svc.prune_disk_cache(0).unwrap();
+        assert_eq!(removed, 1, "disk-cache write should have been enqueued before delivery");
+        assert_eq!(remaining, 0);
     }
 }
