@@ -21,6 +21,7 @@ mod settings;
 mod thumbs;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -79,9 +80,220 @@ pub(crate) fn fold_ascii(s: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Packed contiguous in-memory name index for sub-millisecond substring search (`name:`).
+/// Validated against `(PRAGMA data_version, files_gen)` before every use so any mutation of
+/// `files` (local or from another connection) refreshes it automatically without invalidating
+/// on unrelated writes to `index_state`, `annotations`, or `settings`.
+#[derive(Default)]
+pub(crate) struct NameIndex {
+    valid: bool,
+    data_version: i64,
+    files_gen: u64,
+    /// All lowercased file names concatenated with `b'\0'` separators.
+    buf: Vec<u8>,
+    /// Start byte offset of each entry in `buf`, plus a trailing sentinel `buf.len()`.
+    offsets: Vec<u32>,
+    /// Corresponding `files.id` for each entry.
+    ids: Vec<i64>,
+}
+
+impl NameIndex {
+    pub(crate) fn is_fresh(&self, data_version: i64, files_gen: u64) -> bool {
+        self.valid && self.data_version == data_version && self.files_gen == files_gen
+    }
+
+    pub(crate) fn rebuild_from_conn(
+        &mut self,
+        conn: &Connection,
+        data_version: i64,
+        files_gen: u64,
+    ) -> Result<()> {
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))?;
+        let cap = count.max(0) as usize;
+        self.buf.clear();
+        self.buf.reserve(cap.saturating_mul(24));
+        self.offsets.clear();
+        self.offsets.reserve(cap + 1);
+        self.ids.clear();
+        self.ids.reserve(cap);
+
+        let mut st = conn.prepare_cached("SELECT id, name_lc FROM files")?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let name = r
+                .get_ref(1)?
+                .as_str()
+                .map_err(|e| rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(e)))?;
+            if self.buf.len() + name.len() + 1 > u32::MAX as usize {
+                self.valid = false;
+                return Ok(());
+            }
+            self.offsets.push(self.buf.len() as u32);
+            self.ids.push(id);
+            self.buf.extend_from_slice(name.as_bytes());
+            self.buf.push(0);
+        }
+        self.offsets.push(self.buf.len() as u32);
+        self.data_version = data_version;
+        self.files_gen = files_gen;
+        self.valid = true;
+        Ok(())
+    }
+
+    pub(crate) fn populate_direct(
+        &mut self,
+        data_version: i64,
+        files_gen: u64,
+        buf: Vec<u8>,
+        offsets: Vec<u32>,
+        ids: Vec<i64>,
+    ) {
+        self.buf = buf;
+        self.offsets = offsets;
+        self.ids = ids;
+        self.data_version = data_version;
+        self.files_gen = files_gen;
+        self.valid = true;
+    }
+
+    /// Find all `files.id` whose `name_lc` contains `needle` (already lowercased).
+    /// Returns `None` if matches exceed `max_hits` (caller falls back to SQL `instr`).
+    pub(crate) fn find_contains(&self, needle: &str, max_hits: usize) -> Option<Vec<i64>> {
+        if !self.valid || needle.is_empty() || needle.as_bytes().contains(&0) {
+            return None;
+        }
+        let nb = needle.as_bytes();
+        let buf = self.buf.as_slice();
+        if buf.len() < nb.len() {
+            return Some(Vec::new());
+        }
+        if buf.len() >= 1_048_576 {
+            // Parallel scan across 4 chunks split cleanly on NUL entry boundaries.
+            let n_entries = self.ids.len();
+            let parts = 4usize.min(n_entries / 4096).max(1);
+            if parts > 1 {
+                let per_part = n_entries.div_ceil(parts);
+                let mut bounds = Vec::with_capacity(parts);
+                for p in 0..parts {
+                    let e_start = p * per_part;
+                    let e_end = ((p + 1) * per_part).min(n_entries);
+                    if e_start < e_end {
+                        bounds.push((e_start, e_end));
+                    }
+                }
+                let partial: Vec<Option<Vec<i64>>> = std::thread::scope(|s| {
+                    let handles: Vec<_> = bounds
+                        .into_iter()
+                        .map(|(e_start, e_end)| {
+                            s.spawn(move || {
+                                scan_range_swar(
+                                    buf,
+                                    &self.offsets,
+                                    &self.ids,
+                                    e_start,
+                                    e_end,
+                                    nb,
+                                    max_hits,
+                                )
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("name index scan worker panicked"))
+                        .collect()
+                });
+                let mut out = Vec::new();
+                for chunk in partial {
+                    let c = chunk?;
+                    if out.len() + c.len() > max_hits {
+                        return None;
+                    }
+                    out.extend(c);
+                }
+                return Some(out);
+            }
+        }
+        scan_range_swar(buf, &self.offsets, &self.ids, 0, self.ids.len(), nb, max_hits)
+    }
+}
+
+/// SWAR 8-byte rarest-byte substring scan over `buf[offsets[e_start]..offsets[e_end]]`.
+/// Because entries are separated by `\0` and `needle` contains no `\0`, matches cannot span
+/// across entry boundaries.
+fn scan_range_swar(
+    buf: &[u8],
+    offsets: &[u32],
+    ids: &[i64],
+    e_start: usize,
+    e_end: usize,
+    needle: &[u8],
+    max_hits: usize,
+) -> Option<Vec<i64>> {
+    let n = needle.len();
+    let byte_start = offsets[e_start] as usize;
+    let byte_end = offsets[e_end] as usize;
+    if byte_end.saturating_sub(byte_start) < n {
+        return Some(Vec::new());
+    }
+    // Anchor on the last byte of `needle`: file prefixes like "img_" repeat across hundreds of
+    // thousands of rows, whereas the trailing character is typically far more selective.
+    let anchor_off = n - 1;
+    let anchor = needle[anchor_off];
+    let first = needle[0];
+    let splat = u64::from_ne_bytes([anchor; 8]);
+    let mut hits = Vec::new();
+    let mut pos = byte_start + anchor_off;
+    let limit = byte_end;
+
+    while pos < limit {
+        // Fast 8-byte SWAR scan for `anchor`.
+        while pos + 8 <= limit {
+            let word = u64::from_ne_bytes(buf[pos..pos + 8].try_into().unwrap());
+            let x = word ^ splat;
+            let has_zero =
+                x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+            if has_zero != 0 {
+                #[cfg(target_endian = "little")]
+                let delta = (has_zero.trailing_zeros() >> 3) as usize;
+                #[cfg(target_endian = "big")]
+                let delta = (has_zero.leading_zeros() >> 3) as usize;
+                pos += delta;
+                break;
+            }
+            pos += 8;
+        }
+        if pos >= limit {
+            break;
+        }
+        if buf[pos] == anchor {
+            let cand = pos - anchor_off;
+            if buf[cand] == first && buf[cand..cand + n] == *needle {
+                // Locate entry index within [e_start..e_end) via binary search on `offsets`.
+                let sub = &offsets[e_start..=e_end];
+                let rel = sub.partition_point(|&o| (o as usize) <= cand) - 1;
+                let entry_idx = e_start + rel;
+                hits.push(ids[entry_idx]);
+                if hits.len() > max_hits {
+                    return None;
+                }
+                // Jump directly past this entry's NUL terminator so we never report it twice.
+                let next_entry_start = offsets[entry_idx + 1] as usize;
+                pos = next_entry_start + anchor_off;
+                continue;
+            }
+        }
+        pos += 1;
+    }
+    Some(hits)
+}
+
 /// Handle to the ZXraw Explorer database.
 pub struct Db {
     conn: Mutex<Connection>,
+    name_index: Mutex<NameIndex>,
+    files_gen: AtomicU64,
     path: Option<PathBuf>,
     recovered_from: Option<PathBuf>,
 }
@@ -112,6 +324,8 @@ impl Db {
         match open_conn(&path) {
             Ok(conn) => Ok(Self {
                 conn: Mutex::new(conn),
+                name_index: Mutex::new(NameIndex::default()),
+                files_gen: AtomicU64::new(0),
                 path: Some(path),
                 recovered_from: None,
             }),
@@ -125,6 +339,8 @@ impl Db {
                 let conn = open_conn(&path)?;
                 Ok(Self {
                     conn: Mutex::new(conn),
+                    name_index: Mutex::new(NameIndex::default()),
+                    files_gen: AtomicU64::new(0),
                     path: Some(path),
                     recovered_from: Some(aside),
                 })
@@ -139,6 +355,8 @@ impl Db {
         configure(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            name_index: Mutex::new(NameIndex::default()),
+            files_gen: AtomicU64::new(0),
             path: None,
             recovered_from: None,
         })
@@ -180,6 +398,41 @@ impl Db {
     pub(crate) fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut c = self.conn.lock();
         f(&mut c)
+    }
+
+    pub(crate) fn bump_files_gen(&self) {
+        self.files_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Acquire the connection and ensure the in-memory [`NameIndex`] matches the database's
+    /// current `(PRAGMA data_version, files_gen)` state.
+    pub(crate) fn with_conn_and_name_index<T>(
+        &self,
+        f: impl FnOnce(&mut Connection, &NameIndex) -> Result<T>,
+    ) -> Result<T> {
+        let mut c = self.conn.lock();
+        let data_version: i64 = c.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        let fgen = self.files_gen.load(Ordering::Acquire);
+        let mut idx = self.name_index.lock();
+        if !idx.is_fresh(data_version, fgen) {
+            idx.rebuild_from_conn(&c, data_version, fgen)?;
+        }
+        f(&mut c, &idx)
+    }
+
+    pub(crate) fn refresh_name_index_after_bulk(
+        &self,
+        buf: Vec<u8>,
+        offsets: Vec<u32>,
+        ids: Vec<i64>,
+    ) -> Result<()> {
+        let c = self.conn.lock();
+        let data_version: i64 = c.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        let fgen = self.files_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.name_index
+            .lock()
+            .populate_direct(data_version, fgen, buf, offsets, ids);
+        Ok(())
     }
 
     /// Run `f` inside one transaction (committed if `f` succeeds).
@@ -285,7 +538,9 @@ fn configure(conn: &mut Connection) -> Result<()> {
         "PRAGMA foreign_keys = ON;
          PRAGMA synchronous = NORMAL;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -16000;",
+         PRAGMA cache_size = -64000;
+         PRAGMA mmap_size = 268435456;
+         PRAGMA threads = 4;",
     )?;
     register_functions(conn)?;
     schema::migrate(conn)?;

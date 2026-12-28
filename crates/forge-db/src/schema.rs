@@ -33,6 +33,11 @@ pub const MIGRATIONS: &[Migration] = &[
         description: "index clock: monotonic pass ids and indexed_at stamps",
         sql: V3,
     },
+    Migration {
+        version: 4,
+        description: "search speed: composite present indexes on ext and name",
+        sql: V4,
+    },
 ];
 
 /// Highest schema version this build understands.
@@ -246,6 +251,16 @@ SELECT 1, max(COALESCE((SELECT MAX(indexed_at) FROM files), 0),
 UPDATE index_state SET pending = '[]' WHERE status <> 'complete';
 "#;
 
+const V4: &str = r#"
+-- Replace single-column ext and name indexes with composite (ext, present, name_lc) and
+-- (present, name_lc) so `ext:jpg` and default name-sorted queries with LIMIT read only
+-- matching present rows already in order without a temp B-tree sort.
+DROP INDEX IF EXISTS idx_files_ext;
+DROP INDEX IF EXISTS idx_files_name;
+CREATE INDEX IF NOT EXISTS idx_files_ext_present_name ON files(ext, present, name_lc);
+CREATE INDEX IF NOT EXISTS idx_files_present_name ON files(present, name_lc);
+"#;
+
 /// Path columns are `COLLATE NOCASE` (ASCII case-insensitive) because Windows paths are.
 /// Linux file systems are case-sensitive, so there `IMG.jpg` and `img.jpg` are two files and
 /// must be two rows; the collation is swapped to `BINARY` when the migration runs.
@@ -297,6 +312,13 @@ fn case_sensitive_paths(conn: &mut Connection) -> Result<()> {
             )?
             .query_map([table], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
+        let triggers: Vec<String> = conn
+            .prepare(
+                "SELECT sql FROM sqlite_master
+                 WHERE type = 'trigger' AND tbl_name = ?1 AND sql IS NOT NULL",
+            )?
+            .query_map([table], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         let create = sql
             .replacen(
                 &format!("CREATE TABLE {table}"),
@@ -316,6 +338,9 @@ fn case_sensitive_paths(conn: &mut Connection) -> Result<()> {
             ))?;
             for index in &indexes {
                 tx.execute_batch(index)?;
+            }
+            for trigger in &triggers {
+                tx.execute_batch(trigger)?;
             }
             let broken: i64 =
                 tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
@@ -494,5 +519,35 @@ mod tests {
         let mut conn = Connection::open(&path).unwrap();
         assert!(migrate_with(&mut conn, MIGRATIONS).unwrap().is_empty());
         assert_eq!(db.annotation(1).unwrap().notes.as_deref(), Some("keep me"));
+    }
+
+    #[test]
+    fn v4_upgrade_builds_fts_and_composite_indexes_for_existing_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("forge.db");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            migrate_with(&mut conn, &MIGRATIONS[..3]).unwrap();
+            conn.execute_batch(
+                "INSERT INTO volumes(id, root, last_seen) VALUES (1, '/', 0);
+                 INSERT INTO files(id, volume_id, path, path_lc, parent_path, name, name_lc,
+                                   ext, kind, media_kind, indexed_at, present)
+                 VALUES (1, 1, '/p/Sunset_001.JPG', '/p/sunset_001.jpg', '/p', 'Sunset_001.JPG',
+                         'sunset_001.jpg', 'jpg', 'file', 'image', 100, 1),
+                        (2, 1, '/p/Ärger_Фото.CR3', '/p/ärger_фото.cr3', '/p', 'Ärger_Фото.CR3',
+                         'ärger_фото.cr3', 'cr3', 'file', 'raw', 100, 1);",
+            )
+            .unwrap();
+            assert_eq!(current_version(&conn).unwrap(), 3);
+        }
+
+        let db = crate::Db::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), latest_version());
+        let opts = crate::SearchOptions::default();
+        assert_eq!(db.search_str("name:sunset", &opts).unwrap().len(), 1);
+        assert_eq!(db.search_str("name:ärger", &opts).unwrap().len(), 1);
+        assert_eq!(db.search_str("name:фото", &opts).unwrap().len(), 1);
+        assert_eq!(db.search_str("ext:jpg", &opts).unwrap().len(), 1);
+        assert!(db.integrity_check().unwrap().is_empty());
     }
 }

@@ -72,6 +72,9 @@ struct RunArgs {
     /// Repetitions for thumbnail cold and disk-cache passes.
     #[arg(long, default_value_t = 3)]
     thumb_samples: usize,
+    /// Skip the thumbnail generation benchmark (useful when iterating on core/DB).
+    #[arg(long, default_value_t = false)]
+    skip_thumbs: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -334,7 +337,9 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     let db = benchmark_index_and_search(&root, &tree, args.samples)?;
     benchmark_duplicates(&tree)?;
     benchmark_hashing(&hash_path, args.samples)?;
-    benchmark_thumbnails(&root, &jpeg_files, args.thumb_samples)?;
+    if !args.skip_thumbs {
+        benchmark_thumbnails(&root, &jpeg_files, args.thumb_samples)?;
+    }
     println!(
         "database retained at {}",
         db.path().unwrap_or(Path::new("")).display()

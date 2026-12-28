@@ -15,13 +15,25 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::cloud::{background_read_allowed, is_online_only_metadata};
+use crate::cloud::is_online_only_metadata;
 use crate::error::{CoreError, Result};
 use crate::hashing::{self, Digest};
 use crate::netpath::is_network_path;
 use crate::netpolicy::{NETWORK_HASH_WORKERS, NETWORK_SCAN_WORKERS, pick_workers};
 use crate::ops::{JobCtx, NodeKind, OpIssue, WalkItem, node_kind, walk_tree};
 use crate::paths;
+
+#[inline]
+fn dup_read_allowed(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        crate::cloud::background_read_allowed(path)
+    }
+    #[cfg(not(windows))]
+    {
+        !crate::cloud::is_simulated(path)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DupOptions {
@@ -99,37 +111,336 @@ fn dedupe_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
 /// Collect regular files under `roots` (a root may also be a single file). A root that is an
 /// online-only cloud placeholder is counted in `online_only` and not passed on. Files found by
 /// the walk are checked live just before they are hashed (see `find_duplicates`).
-fn collect_files(
+fn collect_files_parallel(
     roots: &[PathBuf],
+    threads: usize,
     ctx: &JobCtx<'_>,
     errors: &mut Vec<OpIssue>,
     links: &mut u64,
     online_only: &mut u64,
     mut f: impl FnMut(PathBuf, u64),
 ) -> Result<()> {
-    for root in dedupe_roots(roots) {
-        let md = match std::fs::symlink_metadata(&root) {
+    let mut initial_dirs = Vec::new();
+    for root in roots {
+        ctx.cancel.check()?;
+        let md = match std::fs::symlink_metadata(root) {
             Ok(m) => m,
             Err(e) => {
-                errors.push(OpIssue::new(&root, CoreError::io(&root, e).to_string()));
+                errors.push(OpIssue::new(root, CoreError::io(root, e).to_string()));
                 continue;
             }
         };
         match node_kind(&md) {
-            NodeKind::File if is_online_only_metadata(&root, &md) => *online_only += 1,
-            NodeKind::File => f(root, md.len()),
+            NodeKind::File if is_online_only_metadata(root, &md) => *online_only += 1,
+            NodeKind::File => f(root.clone(), md.len()),
             NodeKind::Link => *links += 1,
-            NodeKind::Dir => walk_tree(&root, ctx.cancel, |item| match item {
-                WalkItem::Entry(e) if e.is_file() => {
-                    ctx.progress.add_items(1);
-                    f(e.path.clone(), e.size)
+            NodeKind::Dir => initial_dirs.push(root.clone()),
+        }
+    }
+    if initial_dirs.is_empty() {
+        return Ok(());
+    }
+
+    use parking_lot::{Condvar, Mutex};
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DirState {
+        queue: VecDeque<PathBuf>,
+        active: usize,
+        done: bool,
+    }
+
+    struct WorkerOut {
+        files: Vec<(PathBuf, u64)>,
+        links: u64,
+        errors: Vec<OpIssue>,
+    }
+
+    let state = Mutex::new(DirState {
+        queue: initial_dirs.into_iter().collect(),
+        active: 0,
+        done: false,
+    });
+    let ready = Condvar::new();
+    let cancelled = AtomicUsize::new(0);
+    let n_threads = threads.max(1);
+
+    let outputs: Vec<WorkerOut> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..n_threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut out = WorkerOut {
+                        files: Vec::new(),
+                        links: 0,
+                        errors: Vec::new(),
+                    };
+                    let mut local_subdirs = Vec::new();
+                    loop {
+                        let dir = {
+                            let mut st = state.lock();
+                            loop {
+                                if st.done || ctx.cancel.is_cancelled() {
+                                    st.done = true;
+                                    ready.notify_all();
+                                    return out;
+                                }
+                                if let Some(d) = st.queue.pop_back() {
+                                    st.active += 1;
+                                    break d;
+                                }
+                                if st.active == 0 {
+                                    st.done = true;
+                                    ready.notify_all();
+                                    return out;
+                                }
+                                ready.wait(&mut st);
+                            }
+                        };
+                        local_subdirs.clear();
+                        let before_files = out.files.len();
+                        let res = scan_dir_for_dupes(
+                            &dir,
+                            ctx.cancel,
+                            &mut out.files,
+                            &mut local_subdirs,
+                            &mut out.links,
+                            &mut out.errors,
+                        );
+                        let added = (out.files.len() - before_files) as u64;
+                        if added > 0 {
+                            ctx.progress.add_items(added);
+                        }
+                        if matches!(res, Err(CoreError::Cancelled)) {
+                            cancelled.store(1, Ordering::Relaxed);
+                            let mut st = state.lock();
+                            st.active -= 1;
+                            st.done = true;
+                            ready.notify_all();
+                            return out;
+                        }
+                        let mut st = state.lock();
+                        st.active -= 1;
+                        let pushed = local_subdirs.len();
+                        for sub in local_subdirs.drain(..) {
+                            st.queue.push_back(sub);
+                        }
+                        if pushed == 1 {
+                            ready.notify_one();
+                        } else if pushed > 1 {
+                            ready.notify_all();
+                        } else if st.active == 0 && st.queue.is_empty() {
+                            st.done = true;
+                            ready.notify_all();
+                        }
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("duplicate walk worker panicked"))
+            .collect()
+    });
+
+    if cancelled.load(Ordering::Relaxed) != 0 || ctx.cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    for out in outputs {
+        *links += out.links;
+        errors.extend(out.errors);
+        for (path, size) in out.files {
+            f(path, size);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn scan_dir_for_dupes(
+    dir: &Path,
+    cancel: &forge_jobs::CancelToken,
+    files: &mut Vec<(PathBuf, u64)>,
+    subdirs: &mut Vec<PathBuf>,
+    links: &mut u64,
+    errors: &mut Vec<OpIssue>,
+) -> Result<()> {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, StatxFlags, open, statat, statx};
+    use std::ffi::OsString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let dir_fd = match open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(e) => {
+            let io_err = io::Error::from_raw_os_error(e.raw_os_error());
+            errors.push(OpIssue::new(dir, CoreError::io(dir, io_err).to_string()));
+            return Ok(());
+        }
+    };
+    let stat_fd = match rustix::io::dup(&dir_fd) {
+        Ok(fd) => fd,
+        Err(e) => {
+            let io_err = io::Error::from_raw_os_error(e.raw_os_error());
+            errors.push(OpIssue::new(dir, CoreError::io(dir, io_err).to_string()));
+            return Ok(());
+        }
+    };
+    let mut rd = match Dir::new(dir_fd) {
+        Ok(r) => r,
+        Err(e) => {
+            let io_err = io::Error::from_raw_os_error(e.raw_os_error());
+            errors.push(OpIssue::new(dir, CoreError::io(dir, io_err).to_string()));
+            return Ok(());
+        }
+    };
+
+    let mut dir_prefix = dir.as_os_str().as_bytes().to_vec();
+    if !dir_prefix.ends_with(b"/") {
+        dir_prefix.push(b'/');
+    }
+    let mut use_statx = true;
+    let mut seen = 0usize;
+
+    while let Some(item) = rd.next() {
+        seen += 1;
+        if seen.is_multiple_of(512) {
+            cancel.check()?;
+        }
+        let de = match item {
+            Ok(d) => d,
+            Err(e) => {
+                let io_err = io::Error::from_raw_os_error(e.raw_os_error());
+                errors.push(OpIssue::new(dir, CoreError::io(dir, io_err).to_string()));
+                continue;
+            }
+        };
+        let raw_name = de.file_name();
+        let bytes = raw_name.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        let make_path = || {
+            let mut full = Vec::with_capacity(dir_prefix.len() + bytes.len());
+            full.extend_from_slice(&dir_prefix);
+            full.extend_from_slice(bytes);
+            PathBuf::from(OsString::from_vec(full))
+        };
+        match de.file_type() {
+            FileType::Symlink => *links += 1,
+            FileType::Directory => subdirs.push(make_path()),
+            FileType::RegularFile => {
+                let sz = if use_statx {
+                    match statx(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::SIZE) {
+                        Ok(stx) => Ok(stx.stx_size),
+                        Err(rustix::io::Errno::NOSYS) => {
+                            use_statx = false;
+                            statat(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW)
+                                .map(|st| st.st_size.max(0) as u64)
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    statat(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW)
+                        .map(|st| st.st_size.max(0) as u64)
+                };
+                let path = make_path();
+                match sz {
+                    Ok(size) => files.push((path, size)),
+                    Err(e) => {
+                        let io_err = io::Error::from_raw_os_error(e.raw_os_error());
+                        errors.push(OpIssue::new(&path, CoreError::io(&path, io_err).to_string()));
+                    }
                 }
-                WalkItem::Entry(e) if e.is_link() => *links += 1,
-                WalkItem::Entry(_) => {}
-                WalkItem::Error { path, error } => {
-                    errors.push(OpIssue::new(path, error.to_string()))
+            }
+            _ => {
+                let path = make_path();
+                let res = if use_statx {
+                    match statx(
+                        &stat_fd,
+                        raw_name,
+                        AtFlags::SYMLINK_NOFOLLOW,
+                        StatxFlags::TYPE | StatxFlags::SIZE,
+                    ) {
+                        Ok(stx) => Ok((
+                            FileType::from_raw_mode(u32::from(stx.stx_mode)),
+                            stx.stx_size,
+                        )),
+                        Err(rustix::io::Errno::NOSYS) => {
+                            use_statx = false;
+                            statat(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW).map(|st| {
+                                (
+                                    FileType::from_raw_mode(st.st_mode),
+                                    st.st_size.max(0) as u64,
+                                )
+                            })
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    statat(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW).map(|st| {
+                        (
+                            FileType::from_raw_mode(st.st_mode),
+                            st.st_size.max(0) as u64,
+                        )
+                    })
+                };
+                match res {
+                    Ok((FileType::Symlink, _)) => *links += 1,
+                    Ok((FileType::Directory, _)) => subdirs.push(path),
+                    Ok((FileType::RegularFile, size)) => files.push((path, size)),
+                    Ok(_) => {}
+                    Err(e) => {
+                        let io_err = io::Error::from_raw_os_error(e.raw_os_error());
+                        errors.push(OpIssue::new(&path, CoreError::io(&path, io_err).to_string()));
+                    }
                 }
-            })?,
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn scan_dir_for_dupes(
+    dir: &Path,
+    cancel: &forge_jobs::CancelToken,
+    files: &mut Vec<(PathBuf, u64)>,
+    subdirs: &mut Vec<PathBuf>,
+    links: &mut u64,
+    errors: &mut Vec<OpIssue>,
+) -> Result<()> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            errors.push(OpIssue::new(dir, CoreError::io(dir, e).to_string()));
+            return Ok(());
+        }
+    };
+    for (i, item) in rd.enumerate() {
+        if i.is_multiple_of(512) {
+            cancel.check()?;
+        }
+        let de = match item {
+            Ok(d) => d,
+            Err(e) => {
+                errors.push(OpIssue::new(dir, CoreError::io(dir, e).to_string()));
+                continue;
+            }
+        };
+        let path = de.path();
+        match de.metadata() {
+            Ok(md) => match node_kind(&md) {
+                NodeKind::Link => *links += 1,
+                NodeKind::Dir => subdirs.push(path),
+                NodeKind::File => files.push((path, md.len())),
+            },
+            Err(e) => {
+                errors.push(OpIssue::new(&path, CoreError::io(&path, e).to_string()));
+            }
         }
     }
     Ok(())
@@ -144,6 +455,8 @@ pub fn find_duplicates(
     let mut report = DupReport::default();
     // Any network root makes the whole scan gentler: the stages mix files from all roots.
     let network = roots.iter().any(|r| is_network_path(r));
+    let deduped = dedupe_roots(roots);
+    let need_seen = deduped.len() > 1;
     let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut errors = Vec::new();
@@ -151,8 +464,10 @@ pub fn find_duplicates(
     let mut online_only = 0;
     let stage_start = Instant::now();
     ctx.progress.set_current("scanning");
-    collect_files(
-        roots,
+    let walk_threads = pick_workers(network, io_threads(8), NETWORK_SCAN_WORKERS);
+    collect_files_parallel(
+        &deduped,
+        walk_threads,
         ctx,
         &mut errors,
         &mut links,
@@ -164,7 +479,7 @@ pub fn find_duplicates(
             } else {
                 size >= opts.min_size
             };
-            if wanted && seen.insert(path.clone()) {
+            if wanted && (!need_seen || seen.insert(path.clone())) {
                 by_size.entry(size).or_default().push(path);
             }
         },
@@ -184,8 +499,8 @@ pub fn find_duplicates(
         });
     }
 
-    // Stage 2: partial hash. Dominated by per-file open latency (antivirus scanning of
-    // cold files can cost ~10 ms each), so files are opened on several threads at once.
+    // Stage 2: partial hash. Dominated by per-file open latency, so files are opened on
+    // several threads at once with one reusable 128 KiB read buffer per worker thread.
     let stage_start = Instant::now();
     ctx.progress.set_current("comparing file starts and ends");
     let mut by_partial: HashMap<(u64, u64), Vec<PathBuf>> = HashMap::new();
@@ -193,18 +508,19 @@ pub fn find_duplicates(
         .into_iter()
         .flat_map(|(size, files)| files.into_iter().map(move |p| (size, p)))
         .collect();
-    let hashed = par_map(
+    let hashed = par_map_with_init(
         &items,
         pick_workers(network, io_threads(8), NETWORK_SCAN_WORKERS),
-        |(_, p)| {
+        || vec![0u8; (hashing::PARTIAL_BYTES * 2) as usize + 1],
+        |buf, &(size, ref p)| {
             if ctx.cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
             // Checked live at the moment of reading: an online-only file would download.
-            if !background_read_allowed(p) {
+            if !dup_read_allowed(p) {
                 return Ok(None);
             }
-            hashing::partial_hash(p).map(Some)
+            hashing::partial_hash_known_size(p, size, buf).map(Some)
         },
     );
     ctx.cancel.check()?;
@@ -238,7 +554,7 @@ pub fn find_duplicates(
         &items,
         pick_workers(network, io_threads(4), NETWORK_HASH_WORKERS),
         |(_, p)| {
-            if !background_read_allowed(p) {
+            if !dup_read_allowed(p) {
                 return Ok(None);
             }
             hashing::hash_file(p, ctx.cancel, Some(ctx.progress)).map(Some)
@@ -295,21 +611,40 @@ fn io_threads(max: usize) -> usize {
 
 /// Map `f` over `items` on up to `threads` scoped threads; results keep input order.
 fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    par_map_with_init(items, threads, || (), |(), item| f(item))
+}
+
+/// Like [`par_map`] with per-thread scratch state initialized once per worker and chunked
+/// work-stealing to minimize atomic contention.
+fn par_map_with_init<T: Sync, S, R: Send>(
+    items: &[T],
+    threads: usize,
+    init: impl Fn() -> S + Sync,
+    f: impl Fn(&mut S, &T) -> R + Sync,
+) -> Vec<R> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     if items.len() < 64 || threads <= 1 {
-        return items.iter().map(&f).collect();
+        let mut state = init();
+        return items.iter().map(|it| f(&mut state, it)).collect();
     }
+    const CHUNK: usize = 16;
     let next = AtomicUsize::new(0);
     let mut out: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
     let chunks: Vec<Vec<(usize, R)>> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..threads.min(items.len()))
             .map(|_| {
                 s.spawn(|| {
+                    let mut state = init();
                     let mut local = Vec::new();
                     loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(item) = items.get(i) else { break };
-                        local.push((i, f(item)));
+                        let start = next.fetch_add(CHUNK, Ordering::Relaxed);
+                        if start >= items.len() {
+                            break;
+                        }
+                        let end = (start + CHUNK).min(items.len());
+                        for (offset, item) in items[start..end].iter().enumerate() {
+                            local.push((start + offset, f(&mut state, item)));
+                        }
                     }
                     local
                 })

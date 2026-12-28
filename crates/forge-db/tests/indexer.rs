@@ -454,3 +454,45 @@ fn junctions_are_recorded_but_not_followed() {
     assert_eq!(count(&db, "kind:link name:jump"), 1);
     assert_eq!(count(&db, "secret"), 0);
 }
+
+#[test]
+fn parallel_diff_reindex_handles_unchanged_modified_added_and_deleted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("r");
+    let initial_files = build_tree(&root);
+    let db = Db::open(tmp.path().join("forge.db")).unwrap();
+    let rid = db.add_index_root(&root).unwrap();
+
+    // Fresh bulk index (empty files table -> deferred secondary index & FTS rebuild).
+    let rep1 = Indexer::new(&db).index_root(rid).unwrap();
+    assert_eq!(rep1.outcome, IndexOutcome::Completed);
+    assert_eq!(rep1.items as usize, 1 + 24 + initial_files);
+    assert_eq!(count(&db, "name:IMG_05012"), 1);
+    assert_eq!(count(&db, "ext:cr3"), initial_files as u64);
+
+    // Completely unchanged re-index (lock-free diff path, zero row updates).
+    let rep2 = Indexer::new(&db).index_root(rid).unwrap();
+    assert_eq!(rep2.outcome, IndexOutcome::Completed);
+    assert_eq!(rep2.items as usize, 1 + 24 + initial_files);
+    assert_eq!(rep2.marked_missing, 0);
+    assert_eq!(db.stats().unwrap().offline, 0);
+
+    // Incremental mutation: add 1 file, modify 1 file's size, delete 1 file, exclude 1 dir.
+    let added = root.join("Папка_00/日本語/BrandNew_999.jpg");
+    let modified = root.join("Папка_01/日本語/IMG_01000.CR3");
+    let deleted = root.join("Папка_02/日本語/IMG_02000.CR3");
+    touch(&added, 4096);
+    fs::write(&modified, vec![b'z'; 999]).unwrap();
+    fs::remove_file(&deleted).unwrap();
+    db.add_exclusion(ExclusionKind::Name, "Папка_11").unwrap();
+
+    let rep3 = Indexer::new(&db).index_root(rid).unwrap();
+    assert_eq!(rep3.outcome, IndexOutcome::Completed);
+    // Deleted file (1) + excluded Папка_11 (1 dir + 1 subdir + 25 files = 27) = 28 missing.
+    assert_eq!(rep3.marked_missing, 28);
+    assert_eq!(count(&db, "name:brandnew_999"), 1);
+    assert_eq!(db.file_by_path(&modified).unwrap().unwrap().size, 999);
+    assert!(!db.file_by_path(&deleted).unwrap().unwrap().present);
+    assert_eq!(count(&db, "name:IMG_11000"), 0);
+    assert!(db.integrity_check().unwrap().is_empty());
+}
