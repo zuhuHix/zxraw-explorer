@@ -78,6 +78,23 @@ struct ListJob {
     dir: PathBuf,
     cancel: CancelToken,
     tx: Sender<ChildMsg>,
+    /// Side-effect-free Miller Columns peek: skips online-only archives and never pops a
+    /// password modal.
+    peek: bool,
+}
+
+/// Sends `msg` on a bounded channel without ever blocking past cancellation.
+fn send_cancellable(tx: &Sender<ChildMsg>, cancel: &CancelToken, mut msg: ChildMsg) -> bool {
+    loop {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        match tx.send_timeout(msg, Duration::from_millis(20)) {
+            Ok(()) => return true,
+            Err(crossbeam_channel::SendTimeoutError::Timeout(m)) => msg = m,
+            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return false,
+        }
+    }
 }
 
 /// Queue of the shared listing workers (started on first use).
@@ -96,17 +113,22 @@ fn subdir_queue() -> &'static Sender<ListJob> {
                             continue;
                         }
                         // A folder inside an archive is listed from the archive's index.
-                        if let Some(listed) =
+                        let archive_listed = if job.peek {
+                            crate::archive_ui::list_archive_path_peek(&job.dir, &job.cancel)
+                        } else {
                             crate::archive_ui::list_archive_path_cancellable(&job.dir, &job.cancel)
-                        {
+                        };
+                        if let Some(listed) = archive_listed {
                             let msg = match listed {
                                 ArchiveListing::Folder { entries, .. } => {
                                     for batch in batches(entries) {
-                                        if job.cancel.is_cancelled() {
+                                        if !send_cancellable(
+                                            &job.tx,
+                                            &job.cancel,
+                                            (job.id, job.dir.clone(), ListMsg::Batch(batch)),
+                                        ) {
                                             break;
                                         }
-                                        let batch = ListMsg::Batch(batch);
-                                        let _ = job.tx.send((job.id, job.dir.clone(), batch));
                                     }
                                     ListMsg::Done { errors: 0 }
                                 }
@@ -114,11 +136,15 @@ fn subdir_queue() -> &'static Sender<ListJob> {
                                 ArchiveListing::Failed(e) => ListMsg::Failed(e),
                                 ArchiveListing::NeedsPassword(e) => ListMsg::Failed(e),
                             };
-                            let _ = job.tx.send((job.id, job.dir, msg));
+                            let _ = send_cancellable(&job.tx, &job.cancel, (job.id, job.dir, msg));
                             continue;
                         }
                         let r = listing::list_dir_streaming(&job.dir, LIST_BATCH, &job.cancel, |b| {
-                            let _ = job.tx.send((job.id, job.dir.clone(), ListMsg::Batch(b)));
+                            let _ = send_cancellable(
+                                &job.tx,
+                                &job.cancel,
+                                (job.id, job.dir.clone(), ListMsg::Batch(b)),
+                            );
                         });
                         if job.cancel.is_cancelled() {
                             continue;
@@ -127,7 +153,7 @@ fn subdir_queue() -> &'static Sender<ListJob> {
                             Ok(errors) => ListMsg::Done { errors },
                             Err(e) => ListMsg::Failed(e.to_string()),
                         };
-                        let _ = job.tx.send((job.id, job.dir, msg));
+                        let _ = send_cancellable(&job.tx, &job.cancel, (job.id, job.dir, msg));
                     }
                 });
         }
@@ -723,6 +749,9 @@ impl Pane {
         if self.view == ViewMode::Columns {
             changed |= self.poll_columns();
             self.sync_columns();
+        } else {
+            // Drain any stale column messages so bounded `col_rx` never stalls workers.
+            while self.col_rx.try_recv().is_ok() {}
         }
         let Some(rx) = &self.rx else {
             if self.dirty_sort
@@ -1556,6 +1585,7 @@ impl Pane {
             dir: dir.clone(),
             cancel: cancel.clone(),
             tx: self.child_tx.clone(),
+            peek: false,
         };
         let loading = subdir_queue().send(job).is_ok();
         let staged = replace.then(Vec::new);
@@ -1856,6 +1886,7 @@ impl Pane {
             dir: dir.clone(),
             cancel: cancel.clone(),
             tx: self.col_tx.clone(),
+            peek: true,
         };
         let loading = subdir_queue().send(job).is_ok();
         let error = (!loading).then(|| "the folder could not be listed".to_string());
@@ -1916,6 +1947,7 @@ impl Pane {
             col.cancel.cancel();
         }
         self.columns_cache.clear();
+        while self.col_rx.try_recv().is_ok() {}
     }
 
     /// Right arrow in Miller Columns view: step into the selected folder (or archive),
@@ -2048,6 +2080,9 @@ impl Drop for Pane {
         self.cancel.cancel();
         for load in self.children.values() {
             load.cancel.cancel();
+        }
+        for col in self.columns_cache.values() {
+            col.cancel.cancel();
         }
     }
 }
@@ -3843,5 +3878,43 @@ mod tests {
         assert!(!pane.in_archive());
         settle(&mut pane);
         assert!(pane.archive.is_none());
+    }
+
+    #[test]
+    fn send_cancellable_unblocks_promptly_when_cancelled_on_full_channel() {
+        let (tx, _rx) = bounded::<ChildMsg>(1);
+        let cancel = CancelToken::new();
+        assert!(send_cancellable(
+            &tx,
+            &cancel,
+            (1, PathBuf::from("/a"), ListMsg::Done { errors: 0 }),
+        ));
+        let c2 = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            c2.cancel();
+        });
+        let started = Instant::now();
+        let sent = send_cancellable(
+            &tx,
+            &cancel,
+            (2, PathBuf::from("/b"), ListMsg::Done { errors: 0 }),
+        );
+        handle.join().unwrap();
+        assert!(!sent, "cancelled send on a full channel must abort");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn archive_peek_skips_online_only_archives() {
+        let (_dir, zip) = zip_fixture();
+        forge_core::cloud::simulate_online_only(&zip);
+        let res = crate::archive_ui::list_archive_path_peek(&zip, &CancelToken::new());
+        forge_core::cloud::clear_simulated_online_only(&zip);
+        assert!(
+            matches!(res, Some(ArchiveListing::Failed(ref msg)) if msg.contains("Online-only")),
+            "expected online-only refusal, got {:?}",
+            res.map(|_| "listing")
+        );
     }
 }

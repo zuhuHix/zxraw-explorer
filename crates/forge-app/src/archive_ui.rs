@@ -124,6 +124,30 @@ pub fn list_archive_path_cancellable(
     path: &Path,
     cancel: &forge_jobs::CancelToken,
 ) -> Option<ArchiveListing> {
+    list_archive_path_impl(path, cancel, true)
+}
+
+/// Side-effect-free archive listing used by Miller Columns peek: skips online-only cloud
+/// archives and returns `ArchiveListing::NeedsPassword` on encrypted archives without
+/// popping a password modal.
+pub fn list_archive_path_peek(
+    path: &Path,
+    cancel: &forge_jobs::CancelToken,
+) -> Option<ArchiveListing> {
+    let (file, _) = archive::split_archive_path(path)?;
+    if !forge_core::cloud::background_read_allowed(&file) {
+        return Some(ArchiveListing::Failed(
+            "Online-only archive: open it to download from the cloud".into(),
+        ));
+    }
+    list_archive_path_impl(path, cancel, false)
+}
+
+fn list_archive_path_impl(
+    path: &Path,
+    cancel: &forge_jobs::CancelToken,
+    ask_password: bool,
+) -> Option<ArchiveListing> {
     let (file, inner) = archive::split_archive_path(path)?;
     let password = session_password(&file);
     let progress = Arc::new(forge_jobs::Progress::default());
@@ -139,7 +163,9 @@ pub fn list_archive_path_cancellable(
         Ok(found) => found,
         Err(e @ (CoreError::PasswordRequired(_) | CoreError::WrongPassword(_))) => {
             let wrong = matches!(e, CoreError::WrongPassword(_));
-            request_browse_password(&file, path, wrong);
+            if ask_password {
+                request_browse_password(&file, path, wrong);
+            }
             return Some(ArchiveListing::NeedsPassword(format!(
                 "{}: the file names are encrypted; enter the password to see them",
                 forge_core::paths::name_of(&file)
