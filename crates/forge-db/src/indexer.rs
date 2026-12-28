@@ -749,7 +749,11 @@ impl<'a> Indexer<'a> {
                             }
                         }
                         if direct_ok {
-                            bulk_insert_fresh_tx(
+                            tx.execute_batch("SAVEPOINT bulk_direct;")?;
+                            let buf_len = bulk_state.name_buf.len();
+                            let off_len = bulk_state.name_offsets.len();
+                            let ids_len = bulk_state.name_ids.len();
+                            match bulk_insert_fresh_tx(
                                 tx,
                                 batch,
                                 volume,
@@ -758,7 +762,24 @@ impl<'a> Indexer<'a> {
                                 &mut bulk_state.name_buf,
                                 &mut bulk_state.name_offsets,
                                 &mut bulk_state.name_ids,
-                            )?;
+                            ) {
+                                Ok(_) => {
+                                    tx.execute_batch("RELEASE SAVEPOINT bulk_direct;")?;
+                                }
+                                Err(DbError::Sqlite(rusqlite::Error::SqliteFailure(e, _)))
+                                    if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+                                {
+                                    tx.execute_batch(
+                                        "ROLLBACK TO SAVEPOINT bulk_direct; RELEASE SAVEPOINT bulk_direct;",
+                                    )?;
+                                    bulk_state.name_buf.truncate(buf_len);
+                                    bulk_state.name_offsets.truncate(off_len);
+                                    bulk_state.name_ids.truncate(ids_len);
+                                    direct_ok = false;
+                                    bulk_upsert_prepared_tx(tx, batch, volume, scan_id, false)?;
+                                }
+                                Err(e) => return Err(e),
+                            }
                         } else {
                             bulk_upsert_prepared_tx(tx, batch, volume, scan_id, false)?;
                         }
@@ -2596,6 +2617,59 @@ mod tests {
         assert_eq!(report.marked_missing, 0);
         assert!(db.file_by_path(&dir).unwrap().unwrap().present);
         assert!(db.file_by_path(&file).unwrap().unwrap().present);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_bulk_index_handles_case_differing_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("case_root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("Foo.txt"), b"upper").unwrap();
+        fs::write(root.join("foo.txt"), b"lower").unwrap();
+        fs::write(root.join("sub/Bar.txt"), b"upper2").unwrap();
+        fs::write(root.join("sub/bar.txt"), b"lower2").unwrap();
+
+        let db = Db::open_in_memory().unwrap();
+        let root_id = db.add_index_root(&root).unwrap();
+        let report = Indexer::new(&db).batch_size(2).index_root(root_id).unwrap();
+        assert_eq!(report.outcome, IndexOutcome::Completed);
+        assert!(db.file_by_path(&root.join("Foo.txt")).unwrap().is_some());
+        assert!(db.file_by_path(&root.join("foo.txt")).unwrap().is_some());
+        assert!(db.file_by_path(&root.join("sub/Bar.txt")).unwrap().is_some());
+        assert!(db.file_by_path(&root.join("sub/bar.txt")).unwrap().is_some());
+
+        let opts = crate::SearchOptions::default();
+        assert_eq!(db.search_str("name:foo.txt", &opts).unwrap().len(), 2);
+        assert_eq!(db.search_str("name:bar.txt", &opts).unwrap().len(), 2);
+
+        // Also exercise the SAVEPOINT ConstraintViolation fallback directly when a table's
+        // `UNIQUE(path)` uses `COLLATE NOCASE` and sees `Foo.txt` + `foo.txt` in one chunk.
+        let nocase_db = Db::open_in_memory().unwrap();
+        nocase_db
+            .with_conn(|c| {
+                let sql: String = c.query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'files'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let nocase_sql = sql.replace("COLLATE BINARY", "COLLATE NOCASE");
+                c.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE files;")?;
+                c.execute_batch(&nocase_sql)?;
+                c.execute_batch("PRAGMA foreign_keys = ON;")?;
+                Ok(())
+            })
+            .unwrap();
+        let nocase_root_id = nocase_db.add_index_root(&root).unwrap();
+        let nocase_report = Indexer::new(&nocase_db)
+            .batch_size(2)
+            .index_root(nocase_root_id)
+            .unwrap();
+        assert_eq!(nocase_report.outcome, IndexOutcome::Completed);
+        assert_eq!(
+            nocase_db.search_str("name:foo.txt", &opts).unwrap().len(),
+            1
+        );
     }
 
     #[cfg(windows)]

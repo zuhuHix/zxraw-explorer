@@ -422,8 +422,11 @@ impl Db {
 
     /// Like [`Db::with_files_tx`], acquiring an `IMMEDIATE` write transaction so no external
     /// connection can commit between reading `(pre_data_version, pre_files_gen)` and
-    /// `tx.commit()`, and returning `(out, post_data_version, post_files_gen)` captured under
-    /// the same `self.conn` lock right after commit.
+    /// `tx.commit()`, and returning `(out, data_version, post_files_gen)`.
+    ///
+    /// Because `BEGIN IMMEDIATE` blocks external commits until `tx.commit()` and same-connection
+    /// commits do not change `PRAGMA data_version`, `pre_dv` is the exact `data_version` at
+    /// commit time (re-querying after `tx.commit()` could absorb a concurrent external commit).
     pub(crate) fn with_files_tx_versioned<T>(
         &self,
         f: impl FnOnce(&rusqlite::Transaction<'_>, i64, u64) -> Result<T>,
@@ -440,8 +443,7 @@ impl Db {
             } else {
                 self.files_gen.load(Ordering::Acquire)
             };
-            let post_dv: i64 = c.query_row("PRAGMA data_version", [], |r| r.get(0))?;
-            Ok((out, post_dv, post_fgen))
+            Ok((out, pre_dv, post_fgen))
         })
     }
 
