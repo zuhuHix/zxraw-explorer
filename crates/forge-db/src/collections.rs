@@ -541,8 +541,9 @@ impl Db {
                 validate_import_path(path)?;
             }
         }
-        self.with_tx(|tx| {
-            let mut unresolved = ImportReport::default();
+        self.with_files_tx(
+            |tx| {
+                let mut unresolved = ImportReport::default();
             for c in &data.collections {
                 if c.kind != CollectionKind::Smart {
                     continue;
@@ -669,7 +670,9 @@ impl Db {
                 append_items_tx(tx, id, &file_ids)?;
             }
             Ok(report)
-        })
+            },
+            |report| report.items_placeholder > 0,
+        )
     }
 
     pub fn import_collections_json(&self, json: &str) -> Result<ImportReport> {
@@ -1005,5 +1008,45 @@ mod tests {
                 .as_deref(),
             Some("kind:video")
         );
+    }
+
+    #[test]
+    fn import_collections_invalidates_name_index() {
+        let db = Db::open_in_memory().unwrap();
+        db.upsert_files(&[nf(&wp(r"C:\photos\existing.jpg"))])
+            .unwrap();
+        let offline_opts = SearchOptions {
+            include_offline: true,
+            ..Default::default()
+        };
+        // Warm the in-memory NameIndex on this connection.
+        assert_eq!(
+            db.search_str("name:placeholder_import", &offline_opts)
+                .unwrap()
+                .len(),
+            0
+        );
+
+        let incoming = CollectionsExport {
+            format: EXPORT_FORMAT.into(),
+            version: 1,
+            exported_at: 0,
+            collections: vec![CollectionExport {
+                name: "Imported".into(),
+                kind: CollectionKind::Manual,
+                query: None,
+                items: vec![wp(r"C:\photos\placeholder_import.jpg").into()],
+            }],
+        };
+        let report = db.import_collections(&incoming).unwrap();
+        assert_eq!(report.items_placeholder, 1);
+
+        // Same connection must observe the newly inserted placeholder file immediately.
+        let hits = db
+            .search_str("name:placeholder_import", &offline_opts)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "placeholder_import.jpg");
+        assert!(!hits[0].present);
     }
 }

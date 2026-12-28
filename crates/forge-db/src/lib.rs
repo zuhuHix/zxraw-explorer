@@ -108,6 +108,7 @@ impl NameIndex {
         data_version: i64,
         files_gen: u64,
     ) -> Result<()> {
+        self.valid = false;
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))?;
         let cap = count.max(0) as usize;
         self.buf.clear();
@@ -400,8 +401,42 @@ impl Db {
         f(&mut c)
     }
 
-    pub(crate) fn bump_files_gen(&self) {
-        self.files_gen.fetch_add(1, Ordering::Release);
+    /// Run `f` inside one transaction and, if `should_bump(&out)` is true, increment
+    /// `files_gen` while still holding `self.conn` right after `tx.commit()` succeeds so
+    /// concurrent readers never observe committed `files` changes with a stale `NameIndex`.
+    pub(crate) fn with_files_tx<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
+        should_bump: impl FnOnce(&T) -> bool,
+    ) -> Result<T> {
+        self.with_conn(|c| {
+            let tx = c.transaction()?;
+            let out = f(&tx)?;
+            tx.commit()?;
+            if should_bump(&out) {
+                self.files_gen.fetch_add(1, Ordering::Release);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Like [`Db::with_files_tx`], also returning `PRAGMA data_version` captured under the
+    /// same `self.conn` lock right after `tx.commit()` succeeds.
+    pub(crate) fn with_files_tx_and_data_version<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
+        should_bump: impl FnOnce(&T) -> bool,
+    ) -> Result<(T, i64)> {
+        self.with_conn(|c| {
+            let tx = c.transaction()?;
+            let out = f(&tx)?;
+            tx.commit()?;
+            if should_bump(&out) {
+                self.files_gen.fetch_add(1, Ordering::Release);
+            }
+            let dv: i64 = c.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+            Ok((out, dv))
+        })
     }
 
     /// Acquire the connection and ensure the in-memory [`NameIndex`] matches the database's
@@ -420,8 +455,12 @@ impl Db {
         f(&mut c, &idx)
     }
 
+    /// Populate `NameIndex` directly after a bulk empty-table insert only if `PRAGMA
+    /// data_version` still matches the value captured under `self.conn` at insert commit.
+    /// Otherwise marks `NameIndex` invalid so the next search rebuilds from SQLite.
     pub(crate) fn refresh_name_index_after_bulk(
         &self,
+        expected_data_version: i64,
         buf: Vec<u8>,
         offsets: Vec<u32>,
         ids: Vec<i64>,
@@ -429,9 +468,12 @@ impl Db {
         let c = self.conn.lock();
         let data_version: i64 = c.query_row("PRAGMA data_version", [], |r| r.get(0))?;
         let fgen = self.files_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        self.name_index
-            .lock()
-            .populate_direct(data_version, fgen, buf, offsets, ids);
+        let mut idx = self.name_index.lock();
+        if data_version == expected_data_version {
+            idx.populate_direct(data_version, fgen, buf, offsets, ids);
+        } else {
+            idx.valid = false;
+        }
         Ok(())
     }
 

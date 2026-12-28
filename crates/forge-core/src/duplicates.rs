@@ -15,25 +15,13 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::cloud::is_online_only_metadata;
+use crate::cloud::{background_read_allowed, is_online_only_metadata};
 use crate::error::{CoreError, Result};
 use crate::hashing::{self, Digest};
 use crate::netpath::is_network_path;
 use crate::netpolicy::{NETWORK_HASH_WORKERS, NETWORK_SCAN_WORKERS, pick_workers};
 use crate::ops::{JobCtx, NodeKind, OpIssue, WalkItem, node_kind, walk_tree};
 use crate::paths;
-
-#[inline]
-fn dup_read_allowed(path: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        crate::cloud::background_read_allowed(path)
-    }
-    #[cfg(not(windows))]
-    {
-        !crate::cloud::is_simulated(path)
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DupOptions {
@@ -335,8 +323,17 @@ fn scan_dir_for_dupes(
             FileType::RegularFile => {
                 let sz = if use_statx {
                     match statx(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::SIZE) {
-                        Ok(stx) => Ok(stx.stx_size),
-                        Err(rustix::io::Errno::NOSYS) => {
+                        Ok(stx) if stx.stx_mask & StatxFlags::SIZE.bits() != 0 => Ok(stx.stx_size),
+                        Ok(_) => statat(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW)
+                            .map(|st| st.st_size.max(0) as u64),
+                        Err(e)
+                            if matches!(
+                                e,
+                                rustix::io::Errno::NOSYS
+                                    | rustix::io::Errno::PERM
+                                    | rustix::io::Errno::OPNOTSUPP
+                            ) =>
+                        {
                             use_statx = false;
                             statat(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW)
                                 .map(|st| st.st_size.max(0) as u64)
@@ -357,19 +354,28 @@ fn scan_dir_for_dupes(
                 }
             }
             _ => {
+                const NEED: StatxFlags = StatxFlags::TYPE.union(StatxFlags::SIZE);
                 let path = make_path();
                 let res = if use_statx {
-                    match statx(
-                        &stat_fd,
-                        raw_name,
-                        AtFlags::SYMLINK_NOFOLLOW,
-                        StatxFlags::TYPE | StatxFlags::SIZE,
-                    ) {
-                        Ok(stx) => Ok((
+                    match statx(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW, NEED) {
+                        Ok(stx) if stx.stx_mask & NEED.bits() == NEED.bits() => Ok((
                             FileType::from_raw_mode(u32::from(stx.stx_mode)),
                             stx.stx_size,
                         )),
-                        Err(rustix::io::Errno::NOSYS) => {
+                        Ok(_) => statat(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW).map(|st| {
+                            (
+                                FileType::from_raw_mode(st.st_mode),
+                                st.st_size.max(0) as u64,
+                            )
+                        }),
+                        Err(e)
+                            if matches!(
+                                e,
+                                rustix::io::Errno::NOSYS
+                                    | rustix::io::Errno::PERM
+                                    | rustix::io::Errno::OPNOTSUPP
+                            ) =>
+                        {
                             use_statx = false;
                             statat(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW).map(|st| {
                                 (
@@ -517,7 +523,7 @@ pub fn find_duplicates(
                 return Err(CoreError::Cancelled);
             }
             // Checked live at the moment of reading: an online-only file would download.
-            if !dup_read_allowed(p) {
+            if !background_read_allowed(p) {
                 return Ok(None);
             }
             hashing::partial_hash_known_size(p, size, buf).map(Some)
@@ -554,7 +560,7 @@ pub fn find_duplicates(
         &items,
         pick_workers(network, io_threads(4), NETWORK_HASH_WORKERS),
         |(_, p)| {
-            if !dup_read_allowed(p) {
+            if !background_read_allowed(p) {
                 return Ok(None);
             }
             hashing::hash_file(p, ctx.cancel, Some(ctx.progress)).map(Some)

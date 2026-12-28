@@ -272,11 +272,64 @@ fn platform_sql(sql: &'static str) -> Cow<'static, str> {
     }
 }
 
+/// Internal `settings` key storing JSON-encoded DDL statements temporarily dropped during a
+/// bulk empty-table index load. Replayed on startup if the process crashed before restoring.
+pub(crate) const DEFERRED_FILES_DDL_KEY: &str = "__internal_deferred_files_ddl";
+
+/// Make a saved `CREATE INDEX` / `CREATE TRIGGER` DDL statement idempotent for crash replay.
+pub(crate) fn idempotent_ddl(sql: &str) -> Cow<'_, str> {
+    let trimmed = sql.trim_start();
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.contains("IF NOT EXISTS") {
+        return Cow::Borrowed(sql);
+    }
+    if upper.starts_with("CREATE INDEX ") {
+        return Cow::Owned(format!("CREATE INDEX IF NOT EXISTS {}", &trimmed[13..]));
+    }
+    if upper.starts_with("CREATE UNIQUE INDEX ") {
+        return Cow::Owned(format!(
+            "CREATE UNIQUE INDEX IF NOT EXISTS {}",
+            &trimmed[20..]
+        ));
+    }
+    if upper.starts_with("CREATE TRIGGER ") {
+        return Cow::Owned(format!("CREATE TRIGGER IF NOT EXISTS {}", &trimmed[15..]));
+    }
+    Cow::Borrowed(sql)
+}
+
+/// Replay any deferred `files` indexes/triggers left behind by a crashed bulk index pass.
+pub(crate) fn recover_deferred_ddl(conn: &mut Connection) -> Result<()> {
+    let saved: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            [DEFERRED_FILES_DDL_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(json) = saved else {
+        return Ok(());
+    };
+    let ddls: Vec<String> = serde_json::from_str(&json)?;
+    tracing::warn!(
+        count = ddls.len(),
+        "recovering deferred files indexes/triggers after interrupted bulk index"
+    );
+    let tx = conn.transaction()?;
+    for sql in &ddls {
+        tx.execute_batch(&idempotent_ddl(sql))?;
+    }
+    tx.execute("DELETE FROM settings WHERE key = ?1", [DEFERRED_FILES_DDL_KEY])?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Apply all pending migrations. Returns the versions applied by this call.
 pub(crate) fn migrate(conn: &mut Connection) -> Result<Vec<i64>> {
     let applied = migrate_with(conn, MIGRATIONS)?;
     #[cfg(not(windows))]
     case_sensitive_paths(conn)?;
+    recover_deferred_ddl(conn)?;
     Ok(applied)
 }
 
@@ -548,6 +601,69 @@ mod tests {
         assert_eq!(db.search_str("name:ärger", &opts).unwrap().len(), 1);
         assert_eq!(db.search_str("name:фото", &opts).unwrap().len(), 1);
         assert_eq!(db.search_str("ext:jpg", &opts).unwrap().len(), 1);
+        assert!(db.integrity_check().unwrap().is_empty());
+    }
+
+    #[test]
+    fn crash_recovery_recreates_dropped_deferred_files_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("forge.db");
+        {
+            let db = crate::Db::open(&path).unwrap();
+            // Simulate a crash after BulkIndexGuard recorded deferred DDL and dropped indexes.
+            db.with_conn(|c| {
+                let indexes: Vec<(String, String)> = {
+                    let mut stmt = c.prepare(
+                        "SELECT name, sql FROM sqlite_master
+                         WHERE type = 'index' AND tbl_name = 'files' AND sql IS NOT NULL",
+                    )?;
+                    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect::<rusqlite::Result<_>>()?
+                };
+                assert!(indexes.len() >= 5);
+                let ddls: Vec<String> = indexes.iter().map(|(_, s)| s.clone()).collect();
+                let json = serde_json::to_string(&ddls)?;
+                let tx = c.transaction()?;
+                tx.execute(
+                    "INSERT INTO settings(key, value, updated_at) VALUES (?1, ?2, 0)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![DEFERRED_FILES_DDL_KEY, json],
+                )?;
+                for (name, _) in &indexes {
+                    tx.execute_batch(&format!("DROP INDEX IF EXISTS \"{name}\""))?;
+                }
+                tx.commit()?;
+                let remaining: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master
+                     WHERE type = 'index' AND tbl_name = 'files' AND sql IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(remaining, 0);
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        // Reopening must replay all saved DDL and clear the internal settings marker.
+        let db = crate::Db::open(&path).unwrap();
+        db.with_conn(|c| {
+            let restored: i64 = c.query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND tbl_name = 'files' AND sql IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )?;
+            assert!(restored >= 5, "expected restored indexes, got {restored}");
+            let has_marker: i64 = c.query_row(
+                "SELECT COUNT(*) FROM settings WHERE key = ?1",
+                [DEFERRED_FILES_DDL_KEY],
+                |r| r.get(0),
+            )?;
+            assert_eq!(has_marker, 0);
+            Ok(())
+        })
+        .unwrap();
         assert!(db.integrity_check().unwrap().is_empty());
     }
 }

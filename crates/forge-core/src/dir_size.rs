@@ -502,8 +502,19 @@ fn enumerate(dir: &Path, f: &mut dyn FnMut(RawEntry) -> bool) -> io::Result<bool
             FileType::RegularFile => {
                 let sz = if use_statx {
                     match statx(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::SIZE) {
-                        Ok(stx) => stx.stx_size,
-                        Err(rustix::io::Errno::NOSYS) => {
+                        Ok(stx) if stx.stx_mask & StatxFlags::SIZE.bits() != 0 => stx.stx_size,
+                        Ok(_) => match statat(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
+                            Ok(st) => st.st_size.max(0) as u64,
+                            Err(_) => return Ok(false),
+                        },
+                        Err(e)
+                            if matches!(
+                                e,
+                                rustix::io::Errno::NOSYS
+                                    | rustix::io::Errno::PERM
+                                    | rustix::io::Errno::OPNOTSUPP
+                            ) =>
+                        {
                             use_statx = false;
                             match statat(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
                                 Ok(st) => st.st_size.max(0) as u64,
@@ -522,20 +533,40 @@ fn enumerate(dir: &Path, f: &mut dyn FnMut(RawEntry) -> bool) -> io::Result<bool
             }
             _ => {
                 // Unknown d_type (e.g. XFS/FUSE/older NFS) or special file: fall back to stat.
+                const NEED: StatxFlags = StatxFlags::TYPE.union(StatxFlags::SIZE);
                 if use_statx {
-                    match statx(
-                        &stat_fd,
-                        raw_name,
-                        AtFlags::SYMLINK_NOFOLLOW,
-                        StatxFlags::TYPE | StatxFlags::SIZE,
-                    ) {
-                        Ok(stx) => {
+                    match statx(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW, NEED) {
+                        Ok(stx) if stx.stx_mask & NEED.bits() == NEED.bits() => {
                             let mode_ft = FileType::from_raw_mode(u32::from(stx.stx_mode));
                             let is_dir = mode_ft == FileType::Directory;
                             let is_link = mode_ft == FileType::Symlink;
                             (is_dir, is_link, if is_dir || is_link { 0 } else { stx.stx_size })
                         }
-                        Err(rustix::io::Errno::NOSYS) => {
+                        Ok(_) => match statat(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
+                            Ok(st) => {
+                                let mode_ft = FileType::from_raw_mode(st.st_mode);
+                                let is_dir = mode_ft == FileType::Directory;
+                                let is_link = mode_ft == FileType::Symlink;
+                                (
+                                    is_dir,
+                                    is_link,
+                                    if is_dir || is_link {
+                                        0
+                                    } else {
+                                        st.st_size.max(0) as u64
+                                    },
+                                )
+                            }
+                            Err(_) => return Ok(false),
+                        },
+                        Err(e)
+                            if matches!(
+                                e,
+                                rustix::io::Errno::NOSYS
+                                    | rustix::io::Errno::PERM
+                                    | rustix::io::Errno::OPNOTSUPP
+                            ) =>
+                        {
                             use_statx = false;
                             match statat(&stat_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
                                 Ok(st) => {
