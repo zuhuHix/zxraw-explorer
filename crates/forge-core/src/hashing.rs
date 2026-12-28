@@ -153,22 +153,9 @@ pub fn partial_hash_known_size(path: &Path, expected_size: u64, buf: &mut [u8]) 
     let mut f = File::open(path).map_err(|e| CoreError::io(path, e))?;
     let io = |e| CoreError::io(path, e);
     let want = expected_size as usize;
-    // Try a single `read()` for `want + 1` bytes: on local regular files of `want` bytes, the
-    // kernel returns `want` on the first call (confirming EOF without a second `read()`).
-    let first = loop {
-        match f.read(&mut buf[..want + 1]) {
-            Ok(n) => break n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(io(e)),
-        }
-    };
-    let n = if first == want {
-        first
-    } else if first < want {
-        first + read_up_to(&mut f, &mut buf[first..want + 1]).map_err(io)?
-    } else {
-        first
-    };
+    // Read up to `want + 1` bytes to EOF so any concurrent growth or shrink (including on
+    // SMB/NFS/FUSE or page boundaries) is detected and falls back to `partial_hash_with_buf`.
+    let n = read_up_to(&mut f, &mut buf[..want + 1]).map_err(io)?;
     if n != want {
         return partial_hash_with_buf(path, buf);
     }
@@ -859,5 +846,44 @@ mod tests {
             assert_eq!(partial_hash_with_buf(&p, &mut big_buf).unwrap(), expected);
             assert_eq!(partial_hash_with_buf(&p, &mut small_buf).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn partial_hash_known_size_detects_growth_and_shrink() {
+        let d = tempfile::tempdir().unwrap();
+        let mut buf = vec![0u8; (PARTIAL_BYTES * 2) as usize + 1];
+
+        // File grew past a 4 KiB page boundary while still <= PARTIAL_BYTES * 2.
+        let p_page = d.path().join("grew_page.bin");
+        let data_page: Vec<u8> = (0..8192usize).map(|i| ((i * 19 + 7) % 251) as u8).collect();
+        fs::write(&p_page, &data_page).unwrap();
+        let expected_page = partial_hash(&p_page).unwrap();
+        assert_eq!(
+            partial_hash_known_size(&p_page, 4096, &mut buf).unwrap(),
+            expected_page
+        );
+
+        // File grew from small (<= PARTIAL_BYTES * 2) to large (> PARTIAL_BYTES * 2).
+        let p_large = d.path().join("grew_large.bin");
+        let data_large: Vec<u8> = (0..300_000usize).map(|i| ((i * 23 + 3) % 251) as u8).collect();
+        fs::write(&p_large, &data_large).unwrap();
+        let expected_large = partial_hash(&p_large).unwrap();
+        assert_eq!(
+            partial_hash_known_size(&p_large, 4096, &mut buf).unwrap(),
+            expected_large
+        );
+        assert_eq!(
+            partial_hash_known_size(&p_large, PARTIAL_BYTES * 2, &mut buf).unwrap(),
+            expected_large
+        );
+
+        // File shrank below expected_size.
+        let p_small = d.path().join("shrank.bin");
+        fs::write(&p_small, b"shorter").unwrap();
+        let expected_small = partial_hash(&p_small).unwrap();
+        assert_eq!(
+            partial_hash_known_size(&p_small, 4096, &mut buf).unwrap(),
+            expected_small
+        );
     }
 }

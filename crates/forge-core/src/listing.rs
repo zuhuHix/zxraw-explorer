@@ -156,21 +156,27 @@ pub fn list_dir_streaming(
 }
 
 #[cfg(target_os = "linux")]
+fn statx_unsupported(e: rustix::io::Errno) -> bool {
+    matches!(
+        e,
+        rustix::io::Errno::NOSYS | rustix::io::Errno::PERM | rustix::io::Errno::OPNOTSUPP
+    )
+}
+
+#[cfg(target_os = "linux")]
 fn statx_timestamp_to_system_time(ts: rustix::fs::StatxTimestamp) -> Option<std::time::SystemTime> {
     use std::time::{Duration, UNIX_EPOCH};
-    if ts.tv_sec == 0 && ts.tv_nsec == 0 {
-        return None;
-    }
+    let nsec = ts.tv_nsec.min(999_999_999);
     if ts.tv_sec >= 0 {
-        UNIX_EPOCH.checked_add(Duration::new(ts.tv_sec as u64, ts.tv_nsec))
+        UNIX_EPOCH.checked_add(Duration::new(ts.tv_sec as u64, nsec))
     } else {
         let secs = ts.tv_sec.unsigned_abs();
-        if ts.tv_nsec == 0 {
+        if nsec == 0 {
             UNIX_EPOCH.checked_sub(Duration::from_secs(secs))
         } else {
             UNIX_EPOCH
                 .checked_sub(Duration::from_secs(secs))
-                .and_then(|t| t.checked_add(Duration::from_nanos(u64::from(ts.tv_nsec))))
+                .and_then(|t| t.checked_add(Duration::from_nanos(u64::from(nsec))))
         }
     }
 }
@@ -216,13 +222,14 @@ fn stat_linux_entry(
     let hidden = name.starts_with('.');
 
     if *use_statx {
-        const MASK: StatxFlags = StatxFlags::TYPE
+        const REQUIRED: StatxFlags = StatxFlags::TYPE
             .union(StatxFlags::MODE)
-            .union(StatxFlags::SIZE)
+            .union(StatxFlags::SIZE);
+        const MASK: StatxFlags = REQUIRED
             .union(StatxFlags::MTIME)
             .union(StatxFlags::BTIME);
         match statx(dir_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW, MASK) {
-            Ok(stx) => {
+            Ok(stx) if stx.stx_mask & REQUIRED.bits() == REQUIRED.bits() => {
                 let ft = FileType::from_raw_mode(u32::from(stx.stx_mode));
                 let kind = match ft {
                     FileType::Symlink => EntryKind::Link,
@@ -268,7 +275,10 @@ fn stat_linux_entry(
                     false,
                 );
             }
-            Err(rustix::io::Errno::NOSYS) => {
+            Ok(_) => {
+                // Filesystem omitted required statx fields; fall through to statat.
+            }
+            Err(e) if statx_unsupported(e) => {
                 *use_statx = false;
             }
             Err(_) => {
@@ -470,8 +480,6 @@ fn list_dir_streaming_linux(
         offsets: Vec<u32>,
     }
 
-    let (work_tx, work_rx) = crossbeam_channel::bounded::<NameSlab>(workers * 2);
-    let (res_tx, res_rx) = crossbeam_channel::bounded::<(usize, Vec<FileEntry>, usize)>(workers * 2);
     let shared_statx = AtomicBool::new(use_statx);
     let read_errors = AtomicUsize::new(0);
     let cancelled_flag = AtomicBool::new(false);
@@ -483,6 +491,12 @@ fn list_dir_streaming_linux(
     let cancel_flag_ref = &cancelled_flag;
 
     std::thread::scope(|s| {
+        // Channels live inside `scope` so `res_rx` is guaranteed to drop before `scope` joins
+        // worker threads, preventing deadlock on cancel (`break`) or a `sink` panic.
+        let (work_tx, work_rx) = crossbeam_channel::bounded::<NameSlab>(workers * 2);
+        let (res_tx, res_rx) =
+            crossbeam_channel::bounded::<(usize, Vec<FileEntry>, usize)>(workers * 2);
+
         // Producer thread: drains remaining dirents from `RawDir` into flat byte slabs.
         s.spawn(move || {
             let mut slab_bytes = Vec::with_capacity(batch * 32);
@@ -571,24 +585,29 @@ fn list_dir_streaming_linux(
         drop(res_tx);
 
         // Calling thread delivers completed batches in deterministic dirent order.
-        let mut pending = std::collections::BTreeMap::<usize, (Vec<FileEntry>, usize)>::new();
-        let mut expected_seq = 0usize;
-        while let Ok((seq, entries, batch_errs)) = res_rx.recv() {
-            if seq == expected_seq {
-                errors += batch_errs;
-                sink(entries);
-                expected_seq += 1;
-                while let Some((e, berr)) = pending.remove(&expected_seq) {
-                    errors += berr;
-                    sink(e);
+        // Moving `res_rx` into this inner block ensures it drops immediately on break or panic
+        // before `std::thread::scope` joins the spawned threads.
+        {
+            let rx = res_rx;
+            let mut pending = std::collections::BTreeMap::<usize, (Vec<FileEntry>, usize)>::new();
+            let mut expected_seq = 0usize;
+            while let Ok((seq, entries, batch_errs)) = rx.recv() {
+                if seq == expected_seq {
+                    errors += batch_errs;
+                    sink(entries);
                     expected_seq += 1;
+                    while let Some((e, berr)) = pending.remove(&expected_seq) {
+                        errors += berr;
+                        sink(e);
+                        expected_seq += 1;
+                    }
+                } else {
+                    pending.insert(seq, (entries, batch_errs));
                 }
-            } else {
-                pending.insert(seq, (entries, batch_errs));
-            }
-            if cancel.is_cancelled() {
-                cancel_flag_ref.store(true, AOrd::Relaxed);
-                break;
+                if cancel.is_cancelled() {
+                    cancel_flag_ref.store(true, AOrd::Relaxed);
+                    break;
+                }
             }
         }
     });
@@ -1274,5 +1293,44 @@ mod tests {
             listed.iter().find(|e| e.name == "broken_link").unwrap().kind,
             EntryKind::Link
         );
+    }
+
+    #[test]
+    fn cancel_inside_sink_does_not_deadlock_worker_pool() {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..800 {
+            fs::write(d.path().join(format!("f_{i:04}.txt")), b"x").unwrap();
+        }
+        let cancel = CancelToken::new();
+        let mut batches = 0usize;
+        let res = list_dir_streaming(d.path(), 16, &cancel, |_| {
+            batches += 1;
+            if batches == 2 {
+                // Give workers time to fill the bounded result channel before cancelling.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                cancel.cancel();
+            }
+        });
+        assert!(matches!(res, Err(CoreError::Cancelled)));
+    }
+
+    #[test]
+    fn panic_inside_sink_does_not_deadlock_worker_pool() {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..800 {
+            fs::write(d.path().join(format!("p_{i:04}.txt")), b"x").unwrap();
+        }
+        let cancel = CancelToken::new();
+        let mut batches = 0usize;
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = list_dir_streaming(d.path(), 16, &cancel, |_| {
+                batches += 1;
+                if batches == 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    panic!("simulated sink failure");
+                }
+            });
+        }));
+        assert!(res.is_err());
     }
 }

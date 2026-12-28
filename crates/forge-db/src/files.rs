@@ -787,9 +787,10 @@ impl Db {
     /// Insert or refresh many rows in one transaction; volumes are resolved from each
     /// path's root. Returns ids in input order.
     pub fn upsert_files(&self, files: &[NewFile]) -> Result<Vec<FileId>> {
-        let out = self.with_tx(|tx| upsert_files_tx(tx, files, None, None, &mut VolumeCache::new()))?;
-        self.bump_files_gen();
-        Ok(out)
+        self.with_files_tx(
+            |tx| upsert_files_tx(tx, files, None, None, &mut VolumeCache::new()),
+            |ids| !ids.is_empty(),
+        )
     }
 
     /// Like [`Db::upsert_files`] with an explicit volume for all rows.
@@ -798,9 +799,10 @@ impl Db {
         volume: VolumeId,
         files: &[NewFile],
     ) -> Result<Vec<FileId>> {
-        let out = self.with_tx(|tx| upsert_files_tx(tx, files, Some(volume), None, &mut VolumeCache::new()))?;
-        self.bump_files_gen();
-        Ok(out)
+        self.with_files_tx(
+            |tx| upsert_files_tx(tx, files, Some(volume), None, &mut VolumeCache::new()),
+            |ids| !ids.is_empty(),
+        )
     }
 
     /// Convenience for listing results.
@@ -868,22 +870,21 @@ impl Db {
     /// Delete offline rows. With `keep_annotated`, rows that carry a rating/label/pick/
     /// notes, tags or collection membership are kept so they can still be relinked.
     pub fn purge_offline(&self, keep_annotated: bool) -> Result<u64> {
-        let n = self.with_conn(|c| {
-            let sql = if keep_annotated {
-                "DELETE FROM files WHERE present = 0
-                   AND NOT EXISTS (SELECT 1 FROM annotations a WHERE a.file_id = files.id
-                        AND (a.rating > 0 OR a.label IS NOT NULL OR a.pick <> 0 OR COALESCE(a.notes, '') <> ''))
-                   AND NOT EXISTS (SELECT 1 FROM file_tags t WHERE t.file_id = files.id)
-                   AND NOT EXISTS (SELECT 1 FROM collection_items ci WHERE ci.file_id = files.id)"
-            } else {
-                "DELETE FROM files WHERE present = 0"
-            };
-            Ok(c.execute(sql, [])? as u64)
-        })?;
-        if n > 0 {
-            self.bump_files_gen();
-        }
-        Ok(n)
+        self.with_files_tx(
+            |tx| {
+                let sql = if keep_annotated {
+                    "DELETE FROM files WHERE present = 0
+                       AND NOT EXISTS (SELECT 1 FROM annotations a WHERE a.file_id = files.id
+                            AND (a.rating > 0 OR a.label IS NOT NULL OR a.pick <> 0 OR COALESCE(a.notes, '') <> ''))
+                       AND NOT EXISTS (SELECT 1 FROM file_tags t WHERE t.file_id = files.id)
+                       AND NOT EXISTS (SELECT 1 FROM collection_items ci WHERE ci.file_id = files.id)"
+                } else {
+                    "DELETE FROM files WHERE present = 0"
+                };
+                Ok(tx.execute(sql, [])? as u64)
+            },
+            |&n| n > 0,
+        )
     }
 
     /// Rewrite the path prefix `old` → `new` for a folder (and everything below it) or a
@@ -894,11 +895,10 @@ impl Db {
     /// Rewritten rows are marked present only when their destination exists on disk. Missing
     /// targets are listed in `offline_paths`.
     pub fn relink(&self, old: &Path, new: &Path, volume: Option<VolumeId>) -> Result<RelinkReport> {
-        let out = self.with_tx(|tx| relink_tx(tx, old, new, volume))?;
-        if out.moved > 0 || out.merged > 0 {
-            self.bump_files_gen();
-        }
-        Ok(out)
+        self.with_files_tx(
+            |tx| relink_tx(tx, old, new, volume),
+            |out| out.moved > 0 || out.merged > 0,
+        )
     }
 
     /// Several renames or moves made together (a batch rename), applied as one set in one
@@ -912,46 +912,44 @@ impl Db {
             relink_paths(old, new)?;
         }
         let nonce = now_ms();
-        self.with_tx(|tx| {
-            let mut parked = Vec::with_capacity(pairs.len());
-            for (i, (old, new)) in pairs.iter().enumerate() {
-                let mut root = volume_root_of(Path::new(&normalize_dir(&path_str(old))));
-                if !root.ends_with(SEP) {
-                    root.push(SEP);
+        self.with_files_tx(
+            |tx| {
+                let mut parked = Vec::with_capacity(pairs.len());
+                for (i, (old, new)) in pairs.iter().enumerate() {
+                    let mut root = volume_root_of(Path::new(&normalize_dir(&path_str(old))));
+                    if !root.ends_with(SEP) {
+                        root.push(SEP);
+                    }
+                    // `<` and `>` cannot appear in a Windows file name, so no real file can ever
+                    // be indexed at this staging key.
+                    let temp_s = format!("{root}<zxraw-relink-{nonce}-{i}>");
+                    let (lo, hi) = subtree_bounds(&temp_s);
+                    let taken: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM files WHERE path = ?1 OR (path >= ?2 AND path < ?3))",
+                        params![temp_s, lo, hi],
+                        |r| r.get(0),
+                    )?;
+                    if taken {
+                        return Err(DbError::Invalid(format!(
+                            "relink staging key {temp_s} is already in use"
+                        )));
+                    }
+                    let temp = PathBuf::from(temp_s);
+                    relink_tx(tx, old, &temp, None)?;
+                    parked.push((temp, new));
                 }
-                // `<` and `>` cannot appear in a Windows file name, so no real file can ever
-                // be indexed at this staging key.
-                let temp_s = format!("{root}<zxraw-relink-{nonce}-{i}>");
-                let (lo, hi) = subtree_bounds(&temp_s);
-                let taken: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM files WHERE path = ?1 OR (path >= ?2 AND path < ?3))",
-                    params![temp_s, lo, hi],
-                    |r| r.get(0),
-                )?;
-                if taken {
-                    return Err(DbError::Invalid(format!(
-                        "relink staging key {temp_s} is already in use"
-                    )));
+                let mut report = RelinkReport::default();
+                for (temp, new) in parked {
+                    let part = relink_tx(tx, &temp, new, None)?;
+                    report.moved += part.moved;
+                    report.merged += part.merged;
+                    report.conflicts.extend(part.conflicts);
+                    report.offline_paths.extend(part.offline_paths);
                 }
-                let temp = PathBuf::from(temp_s);
-                relink_tx(tx, old, &temp, None)?;
-                parked.push((temp, new));
-            }
-            let mut report = RelinkReport::default();
-            for (temp, new) in parked {
-                let part = relink_tx(tx, &temp, new, None)?;
-                report.moved += part.moved;
-                report.merged += part.merged;
-                report.conflicts.extend(part.conflicts);
-                report.offline_paths.extend(part.offline_paths);
-            }
-            Ok(report)
-        })
-        .inspect(|r| {
-            if r.moved > 0 || r.merged > 0 {
-                self.bump_files_gen();
-            }
-        })
+                Ok(report)
+            },
+            |r| r.moved > 0 || r.merged > 0,
+        )
     }
 
     /// Folders to re-list after a relink: `root` itself and every folder that holds a row

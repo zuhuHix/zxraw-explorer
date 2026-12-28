@@ -575,6 +575,11 @@ fn with_lowercased<R>(src: &str, f: impl FnOnce(&str) -> R) -> R {
                 return f(&src.to_lowercase());
             }
         } else {
+            if c == 'Σ' {
+                // Greek capital sigma is context-sensitive (final 'ς' vs 'σ'), which only
+                // whole-string `str::to_lowercase()` handles.
+                return f(&src.to_lowercase());
+            }
             for lc in c.to_lowercase() {
                 let clen = lc.len_utf8();
                 if len + clen <= buf.len() {
@@ -2263,5 +2268,12 @@ mod tests {
         assert!(q("name:фото_99").matches_entry(&long_entry));
         assert!(q("фото_*.jpg").matches_entry(&long_entry));
         assert!(!q("name:missing").matches_entry(&long_entry));
+
+        // Greek capital sigma at word end (followed by non-case-ignorable `_` / space)
+        // lowercases contextually to final sigma (`ς`), matching `str::to_lowercase()`.
+        let greek = entry(r"D:\Photos\ΟΔΥΣΣΕΥΣ 01.jpg", 128, EntryKind::File, 0);
+        assert_eq!(greek.name.to_lowercase(), "οδυσσευς 01.jpg");
+        assert!(q("name:οδυσσευς").matches_entry(&greek));
+        assert!(q("οδυσσευς").matches_entry(&greek));
     }
 }
