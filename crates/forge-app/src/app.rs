@@ -1141,7 +1141,7 @@ impl ZxrawApp {
                 ui.add_space(4.0);
 
                 let dual = self.tab().right.is_some();
-                if icons::button(ui, Icon::DualPane, "Dual pane", dual, true)
+                if icons::toggle_button(ui, Icon::DualPane, "Dual pane", dual, true)
                     .on_hover_text(crate::commands::tooltip(
                         "Dual pane",
                         Cmd::ToggleDualPane,
@@ -1151,7 +1151,13 @@ impl ZxrawApp {
                 {
                     self.run(Cmd::ToggleDualPane, &ctx);
                 }
-                if icons::button(ui, Icon::PreviewPanel, "Preview panel", self.show_preview, true)
+                if icons::toggle_button(
+                    ui,
+                    Icon::PreviewPanel,
+                    "Preview panel",
+                    self.show_preview,
+                    true,
+                )
                     .on_hover_text(crate::commands::tooltip(
                         "Preview panel",
                         Cmd::TogglePreview,
@@ -1161,7 +1167,13 @@ impl ZxrawApp {
                 {
                     self.run(Cmd::TogglePreview, &ctx);
                 }
-                if icons::button(ui, Icon::QuickLook, "Quick Look", self.quicklook.open, true)
+                if icons::toggle_button(
+                    ui,
+                    Icon::QuickLook,
+                    "Quick Look",
+                    self.quicklook.open,
+                    true,
+                )
                     .on_hover_text(crate::commands::tooltip(
                         "Quick Look",
                         Cmd::QuickLook,

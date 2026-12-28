@@ -18,10 +18,11 @@ use egui::{
     Align, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Rect, RichText, Sense,
     Stroke, TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
-use forge_core::archive::ArchiveListing;
+use forge_core::archive::ArchiveIndex;
 use forge_core::model::{EntryKind, MediaKind, format_size};
+use forge_core::ops::JobCtx;
 use forge_core::FileEntry;
-use forge_jobs::CancelToken;
+use forge_jobs::{CancelToken, Progress};
 use forge_media::{DecodeLimits, FfTools, VideoMetadata};
 use parking_lot::Mutex;
 
@@ -36,27 +37,48 @@ use crate::theme;
 use crate::views::{self, ThumbProvider};
 
 // ---------------------------------------------------------------------------
-// Bounded shared worker pool for Quick Look background loads
+// Bounded isolated worker queues for Quick Look background loads
 // ---------------------------------------------------------------------------
 
 type QuickLookTask = Box<dyn FnOnce() + Send + 'static>;
 
-fn quicklook_worker() -> &'static Sender<QuickLookTask> {
+fn spawn_single_worker(name: &'static str) -> Sender<QuickLookTask> {
+    let (tx, rx) = unbounded::<QuickLookTask>();
+    let _ = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            for task in rx {
+                task();
+            }
+        });
+    tx
+}
+
+/// Dedicated worker for screen-res image/RAW decodes so slow audio/archive probes never starve them.
+fn quicklook_image_worker() -> &'static Sender<QuickLookTask> {
     static WORKER: OnceLock<Sender<QuickLookTask>> = OnceLock::new();
-    WORKER.get_or_init(|| {
-        let (tx, rx) = unbounded::<QuickLookTask>();
-        for n in 0..2 {
-            let rx = rx.clone();
-            let _ = std::thread::Builder::new()
-                .name(format!("quicklook-worker-{n}"))
-                .spawn(move || {
-                    for task in rx {
-                        task();
-                    }
-                });
-        }
-        tx
-    })
+    WORKER.get_or_init(|| spawn_single_worker("quicklook-image"))
+}
+
+/// Dedicated worker for audio ffprobe, archive indexing, and folder sampling.
+fn quicklook_probe_worker() -> &'static Sender<QuickLookTask> {
+    static WORKER: OnceLock<Sender<QuickLookTask>> = OnceLock::new();
+    WORKER.get_or_init(|| spawn_single_worker("quicklook-probe"))
+}
+
+/// Refuses background Quick Look reads on network paths and online-only cloud placeholders.
+fn check_background_access(path: &Path, noun: &str) -> Result<(), String> {
+    if forge_core::netpath::is_network_path(path) {
+        return Err(format!(
+            "Network {noun} preview is skipped to keep browsing responsive"
+        ));
+    }
+    if !forge_core::cloud::background_read_allowed(path) {
+        return Err(format!(
+            "Online-only {noun}: open it to download from the cloud"
+        ));
+    }
+    Ok(())
 }
 
 enum ImageResult {
@@ -104,6 +126,7 @@ impl ImageLoader {
         path: &Path,
         ffmpeg_dir: Option<&Path>,
         ctx: &egui::Context,
+        allow_spawn: bool,
     ) -> Option<Result<(TextureHandle, [u32; 2]), String>> {
         if let Some((p, tex, nat)) = &self.texture
             && p == path
@@ -137,6 +160,9 @@ impl ImageLoader {
                 }
             }
         }
+        if !allow_spawn {
+            return None;
+        }
         if self.requested.as_ref().map(|(p, _)| p.as_path()) != Some(path) {
             self.generation = self.generation.wrapping_add(1);
             let id = self.generation;
@@ -149,19 +175,13 @@ impl ImageLoader {
             let p = path.to_path_buf();
             let ff_dir = ffmpeg_dir.map(Path::to_path_buf);
             let ctx = ctx.clone();
-            let sent = quicklook_worker().send(Box::new(move || {
+            let sent = quicklook_image_worker().send(Box::new(move || {
                 if cancel.is_cancelled() {
                     return;
                 }
-                if !forge_core::cloud::background_read_allowed(&p) {
+                if let Err(msg) = check_background_access(&p, "file") {
                     if !cancel.is_cancelled() {
-                        *slot.lock() = Some((
-                            id,
-                            p,
-                            ImageResult::Failed(
-                                "Online-only file: open it to download from the cloud".into(),
-                            ),
-                        ));
+                        *slot.lock() = Some((id, p, ImageResult::Failed(msg)));
                         ctx.request_repaint();
                     }
                     return;
@@ -236,6 +256,7 @@ impl<T: Clone + Send + 'static> AsyncSlot<T> {
         &mut self,
         path: &Path,
         ctx: &egui::Context,
+        allow_spawn: bool,
         work: impl FnOnce(PathBuf, CancelToken) -> Result<T, String> + Send + 'static,
     ) -> Option<Result<T, String>> {
         if let Some((id, p, r)) = &*self.slot.lock()
@@ -243,6 +264,9 @@ impl<T: Clone + Send + 'static> AsyncSlot<T> {
             && p == path
         {
             return Some(r.clone());
+        }
+        if !allow_spawn {
+            return None;
         }
         if self.requested.as_deref() != Some(path) {
             self.generation = self.generation.wrapping_add(1);
@@ -254,7 +278,7 @@ impl<T: Clone + Send + 'static> AsyncSlot<T> {
             let slot = self.slot.clone();
             let p = path.to_path_buf();
             let ctx = ctx.clone();
-            let sent = quicklook_worker().send(Box::new(move || {
+            let sent = quicklook_probe_worker().send(Box::new(move || {
                 if cancel.is_cancelled() {
                     return;
                 }
@@ -284,12 +308,7 @@ fn read_folder_sample(dir: &Path, cancel: &CancelToken) -> Result<FolderPreview,
     if cancel.is_cancelled() {
         return Err("Cancelled".into());
     }
-    if forge_core::netpath::is_network_path(dir) {
-        return Err("Network folder preview is skipped to keep browsing responsive".into());
-    }
-    if !forge_core::cloud::background_read_allowed(dir) {
-        return Err("Online-only folder: open it to download from the cloud".into());
-    }
+    check_background_access(dir, "folder")?;
     let rd = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
     let mut total = 0usize;
     let mut items = Vec::new();
@@ -319,13 +338,25 @@ fn read_folder_sample(dir: &Path, cancel: &CancelToken) -> Result<FolderPreview,
     })
 }
 
+fn read_archive_index(path: &Path, cancel: &CancelToken) -> Result<Arc<ArchiveIndex>, String> {
+    if cancel.is_cancelled() {
+        return Err("Cancelled".into());
+    }
+    check_background_access(path, "archive")?;
+    let stamp = forge_core::archive::archive_stamp(path).map_err(|e| e.to_string())?;
+    let progress = Progress::default();
+    let ctx = JobCtx::new(cancel, &progress);
+    forge_core::archive::index_cached_stamped(path, stamp, None, Some(&ctx))
+        .map_err(|e| e.to_string())
+}
+
 /// Floating Spacebar Quick Look state.
 #[derive(Default)]
 pub struct QuickLook {
     pub open: bool,
     pub path: Option<PathBuf>,
     image: ImageLoader,
-    archive: AsyncSlot<ArchiveListing>,
+    archive: AsyncSlot<Arc<ArchiveIndex>>,
     audio: AsyncSlot<VideoMetadata>,
     folder: AsyncSlot<FolderPreview>,
 }
@@ -383,18 +414,22 @@ impl QuickLook {
         if !app.quicklook.open {
             return;
         }
-        // Keep Quick Look synced with the focused pane's cursor entry.
+        let input_blocked =
+            app.viewer.is_some() || app.palette.is_some() || crate::actions::modal_open(app);
+
+        // Keep Quick Look synced with the focused pane's cursor entry; do not auto-close while
+        // another modal, palette, or viewer is on top.
         let entry = app.pane().cursor_entry().cloned();
         let Some(entry) = entry else {
-            app.quicklook.close();
+            if !input_blocked {
+                app.quicklook.close();
+            }
             return;
         };
         app.quicklook.path = Some(entry.path.clone());
 
         let pos = app.pane().cursor.unwrap_or(0);
         let total = app.pane().visible.len().max(1);
-        let input_blocked =
-            app.viewer.is_some() || app.palette.is_some() || crate::actions::modal_open(app);
 
         // Consume Quick Look keyboard controls only when no modal, viewer, or palette is on top.
         let (dismiss, prev, next, open_it, rate_cmd) = if input_blocked {
@@ -580,7 +615,14 @@ impl QuickLook {
                     .show(ui, |ui| {
                         ui.set_width(panel_w - 32.0);
                         ui.set_height(body_h - 32.0);
-                        render_body(app, ui, &entry, panel_w - 32.0, body_h - 32.0);
+                        render_body(
+                            app,
+                            ui,
+                            &entry,
+                            panel_w - 32.0,
+                            body_h - 32.0,
+                            !input_blocked,
+                        );
                     });
 
                 // Crisp footer hairline.
@@ -616,7 +658,7 @@ impl QuickLook {
                     });
             });
 
-        if !input_blocked && modal.should_close() || close_clicked {
+        if (!input_blocked && modal.should_close()) || close_clicked {
             app.quicklook.close();
         } else if open_clicked {
             app.quicklook.close();
@@ -946,7 +988,14 @@ fn render_unified_meta(ui: &mut Ui, width: f32, rows: &[MetaRow]) {
     }
 }
 
-fn render_body(app: &mut ZxrawApp, ui: &mut Ui, entry: &FileEntry, w: f32, h: f32) {
+fn render_body(
+    app: &mut ZxrawApp,
+    ui: &mut Ui,
+    entry: &FileEntry,
+    w: f32,
+    h: f32,
+    allow_spawn: bool,
+) {
     let palette = theme::palette(ui.ctx());
     let in_archive = app.pane().in_archive();
 
@@ -963,12 +1012,12 @@ fn render_body(app: &mut ZxrawApp, ui: &mut Ui, entry: &FileEntry, w: f32, h: f3
     // 2. Folder quick look.
     if entry.kind == EntryKind::Dir {
         let folder_size = app.ops.folder_sizes.get(&entry.path);
-        let sample = app
-            .quicklook
-            .folder
-            .get_or_spawn(&entry.path, ui.ctx(), |p, cancel| {
-                read_folder_sample(&p, &cancel)
-            });
+        let sample = app.quicklook.folder.get_or_spawn(
+            &entry.path,
+            ui.ctx(),
+            allow_spawn,
+            |p, cancel| read_folder_sample(&p, &cancel),
+        );
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0;
             let left_w = 248.0;
@@ -1085,15 +1134,17 @@ fn render_body(app: &mut ZxrawApp, ui: &mut Ui, entry: &FileEntry, w: f32, h: f3
                 egui::StrokeKind::Inside,
             );
             let inner = canvas_rect.shrink(8.0);
-            let hi_res = app
-                .quicklook
-                .image
-                .get(&entry.path, ffmpeg_dir.as_deref(), ui.ctx());
+            let hi_res =
+                app.quicklook
+                    .image
+                    .get(&entry.path, ffmpeg_dir.as_deref(), ui.ctx(), allow_spawn);
             let mut drew = false;
             if let Some(Ok((ref tex, _nat))) = hi_res {
                 paint_fitted_texture(ui.painter(), inner, tex);
                 drew = true;
-            } else if let Some(thumb) = app.ops.thumbs.thumb(ui, entry, 512) {
+            } else if allow_spawn
+                && let Some(thumb) = app.ops.thumbs.thumb(ui, entry, 512)
+            {
                 paint_fitted_texture(ui.painter(), inner, &thumb);
                 drew = true;
             }
@@ -1116,13 +1167,15 @@ fn render_body(app: &mut ZxrawApp, ui: &mut Ui, entry: &FileEntry, w: f32, h: f3
                 ui.set_width(meta_w);
                 egui::ScrollArea::vertical().max_height(h).show(ui, |ui| {
                     let mut rows = Vec::new();
-                    match app.ops.meta.get(entry, ui.ctx()) {
-                        Some(Ok(MediaMeta::Image(m))) => push_image_meta_rows(&mut rows, &m),
-                        Some(Err(e)) => {
-                            ui.label(RichText::new(e).small().color(palette.text_muted));
-                            ui.add_space(6.0);
+                    if allow_spawn {
+                        match app.ops.meta.get(entry, ui.ctx()) {
+                            Some(Ok(MediaMeta::Image(m))) => push_image_meta_rows(&mut rows, &m),
+                            Some(Err(e)) => {
+                                ui.label(RichText::new(e).small().color(palette.text_muted));
+                                ui.add_space(6.0);
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                     push_file_meta_rows(&mut rows, entry);
                     render_unified_meta(ui, meta_w, &rows);
@@ -1149,7 +1202,7 @@ fn render_body(app: &mut ZxrawApp, ui: &mut Ui, entry: &FileEntry, w: f32, h: f3
                 egui::StrokeKind::Inside,
             );
             if is_video {
-                if let Some(tex) = app.ops.thumbs.thumb(ui, entry, 640) {
+                if allow_spawn && let Some(tex) = app.ops.thumbs.thumb(ui, entry, 640) {
                     paint_fitted_texture(ui.painter(), box_rect.shrink(8.0), &tex);
                 } else {
                     icons::paint(
@@ -1176,41 +1229,42 @@ fn render_body(app: &mut ZxrawApp, ui: &mut Ui, entry: &FileEntry, w: f32, h: f3
                 egui::ScrollArea::vertical().max_height(h).show(ui, |ui| {
                     let mut rows = Vec::new();
                     if is_video {
-                        match app.ops.meta.get(entry, ui.ctx()) {
-                            Some(Ok(MediaMeta::Video(m))) => push_video_meta_rows(&mut rows, &m),
-                            Some(Err(e)) => {
-                                ui.label(RichText::new(e).small().color(palette.text_muted));
-                                ui.add_space(6.0);
+                        if allow_spawn {
+                            match app.ops.meta.get(entry, ui.ctx()) {
+                                Some(Ok(MediaMeta::Video(m))) => {
+                                    push_video_meta_rows(&mut rows, &m)
+                                }
+                                Some(Err(e)) => {
+                                    ui.label(RichText::new(e).small().color(palette.text_muted));
+                                    ui.add_space(6.0);
+                                }
+                                None => {
+                                    ui.label(
+                                        RichText::new("Reading media metadata…")
+                                            .small()
+                                            .color(palette.text_muted),
+                                    );
+                                    ui.add_space(6.0);
+                                }
+                                _ => {}
                             }
-                            None => {
-                                ui.label(
-                                    RichText::new("Reading media metadata…")
-                                        .small()
-                                        .color(palette.text_muted),
-                                );
-                                ui.add_space(6.0);
-                            }
-                            _ => {}
                         }
                     } else {
                         let ff_dir = ffmpeg_dir.clone();
-                        match app
-                            .quicklook
-                            .audio
-                            .get_or_spawn(&entry.path, ui.ctx(), move |p, cancel| {
+                        match app.quicklook.audio.get_or_spawn(
+                            &entry.path,
+                            ui.ctx(),
+                            allow_spawn,
+                            move |p, cancel| {
                                 if cancel.is_cancelled() {
                                     return Err("Cancelled".into());
                                 }
-                                if !forge_core::cloud::background_read_allowed(&p) {
-                                    return Err(
-                                        "Online-only file: open it to download from the cloud"
-                                            .into(),
-                                    );
-                                }
+                                check_background_access(&p, "audio")?;
                                 FfTools::discover_with(ff_dir.as_deref())
                                     .probe(&p)
                                     .map_err(|e| e.to_string())
-                            }) {
+                            },
+                        ) {
                             Some(Ok(m)) => push_video_meta_rows(&mut rows, &m),
                             Some(Err(e)) => {
                                 ui.label(RichText::new(e).small().color(palette.text_muted));
@@ -1237,20 +1291,15 @@ fn render_body(app: &mut ZxrawApp, ui: &mut Ui, entry: &FileEntry, w: f32, h: f3
     // 5. Archive contents preview.
     if entry.media_kind() == MediaKind::Archive || forge_core::archive::is_archive_name(&entry.path)
     {
-        let listed = app
-            .quicklook
-            .archive
-            .get_or_spawn(&entry.path, ui.ctx(), |p, cancel| {
-                if cancel.is_cancelled() {
-                    return Err("Cancelled".into());
-                }
-                if !forge_core::cloud::background_read_allowed(&p) {
-                    return Err("Online-only archive: open it to download from the cloud".into());
-                }
-                forge_core::archive::list(&p).map_err(|e| e.to_string())
-            });
+        let listed = app.quicklook.archive.get_or_spawn(
+            &entry.path,
+            ui.ctx(),
+            allow_spawn,
+            |p, cancel| read_archive_index(&p, &cancel),
+        );
         match listed {
-            Some(Ok(listing)) => {
+            Some(Ok(index)) => {
+                let listing = &index.listing;
                 let total_uncomp: u64 = listing
                     .entries
                     .iter()
@@ -1334,7 +1383,12 @@ fn render_body(app: &mut ZxrawApp, ui: &mut Ui, entry: &FileEntry, w: f32, h: f3
             .show(ui, |ui| {
                 ui.set_width((w - 24.0).max(180.0));
                 ui.set_height((h - 24.0).max(120.0));
-                match app.ops.text_preview.get(&entry.path, ui.ctx()) {
+                let text_res = if allow_spawn {
+                    app.ops.text_preview.get(&entry.path, ui.ctx())
+                } else {
+                    None
+                };
+                match text_res {
                     Some(Ok(text)) => {
                         let numbered = number_lines(&text, 400);
                         egui::ScrollArea::both().show(ui, |ui| {
@@ -1411,29 +1465,42 @@ fn draw_listing_row(
         );
     }
     let inner = rect.shrink2(vec2(8.0, 0.0));
-    let mut row_ui = ui.new_child(
+    let icon_w = 16.0;
+    let gap = 8.0;
+    icons::paint(
+        ui.painter(),
+        pos2(inner.min.x + icon_w * 0.5, inner.center().y),
+        14.0,
+        icon,
+        palette.text_muted,
+    );
+    // Measure and reserve the right-aligned size text first so long names truncate cleanly
+    // instead of pushing size_text off the right edge.
+    let size_galley = size_text.map(|sz| {
+        ui.painter()
+            .layout_no_wrap(sz, FontId::monospace(11.0), palette.text_muted)
+    });
+    let size_reserved = size_galley.as_ref().map_or(0.0, |g| g.size().x + gap);
+    let name_min_x = inner.min.x + icon_w + gap;
+    let name_max_x = (inner.max.x - size_reserved).max(name_min_x + 24.0);
+    let name_rect = Rect::from_min_max(pos2(name_min_x, inner.min.y), pos2(name_max_x, inner.max.y));
+    let mut name_ui = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(inner)
+            .max_rect(name_rect)
             .layout(Layout::left_to_right(Align::Center)),
     );
-    row_ui.spacing_mut().item_spacing.x = 8.0;
-    let (ir, _) = row_ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-    icons::paint(row_ui.painter(), ir.center(), 14.0, icon, palette.text_muted);
     let label_rt = if mono_name {
         RichText::new(name).monospace().size(12.0).color(palette.text)
     } else {
         RichText::new(name).size(12.5).color(palette.text)
     };
-    row_ui.add(egui::Label::new(label_rt).truncate());
-    if let Some(sz) = size_text {
-        row_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(sz)
-                    .small()
-                    .monospace()
-                    .color(palette.text_muted),
-            );
-        });
+    name_ui.add(egui::Label::new(label_rt).truncate());
+    if let Some(galley) = size_galley {
+        let pos = pos2(
+            inner.max.x - galley.size().x,
+            inner.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(pos, galley, palette.text_muted);
     }
 }
 
@@ -1582,7 +1649,50 @@ mod tests {
         *slot.slot.lock() = Some((0, path.clone(), Ok("stale".into())));
         slot.requested = Some(path.clone());
         let ctx = egui::Context::default();
-        assert!(slot.get_or_spawn(&path, &ctx, |_, _| Ok("fresh".into())).is_none());
+        assert!(
+            slot.get_or_spawn(&path, &ctx, true, |_, _| Ok("fresh".into()))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn blocked_input_does_not_spawn_background_work() {
+        let mut slot: AsyncSlot<String> = AsyncSlot::default();
+        let path = PathBuf::from("/tmp/blocked.txt");
+        let ctx = egui::Context::default();
+        let gen_before = slot.generation;
+        assert!(
+            slot.get_or_spawn(&path, &ctx, false, |_, _| Ok("should-not-run".into()))
+                .is_none()
+        );
+        assert_eq!(slot.generation, gen_before);
+        assert!(slot.requested.is_none());
+    }
+
+    #[test]
+    fn background_access_and_cancellable_archive_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("sample.zip");
+        std::fs::write(&fake, b"not-a-zip").unwrap();
+
+        // Cloud online-only file is rejected uniformly for file/audio/archive.
+        forge_core::cloud::simulate_online_only(&fake);
+        assert!(check_background_access(&fake, "file").is_err());
+        assert!(check_background_access(&fake, "audio").is_err());
+        assert!(read_archive_index(&fake, &CancelToken::new()).is_err());
+        forge_core::cloud::clear_simulated_online_only(&fake);
+
+        // Pre-cancelled token exits read_archive_index immediately.
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        assert!(read_archive_index(&fake, &cancelled).is_err());
+
+        // UNC network path is rejected without touching the network.
+        let net = Path::new(r"\\192.0.2.1\share\demo.zip");
+        if forge_core::netpath::is_network_path(net) {
+            assert!(check_background_access(net, "file").is_err());
+            assert!(read_archive_index(net, &CancelToken::new()).is_err());
+        }
     }
 
     #[test]
