@@ -544,6 +544,12 @@ pub fn run(app: &mut ZxrawApp, cmd: Cmd, _ctx: &egui::Context) {
         }
         Cmd::OpenWith => {
             if let Some(p) = app.pane().rename_target().map(|e| e.path.clone()) {
+                #[cfg(target_os = "linux")]
+                if !app.testhook.active() {
+                    let ctx = app.ops.ctx.clone();
+                    crate::shell_actions::open_with_picker(app, p, ctx);
+                    return;
+                }
                 app.ops
                     .spawn_shell("Open with", move || forge_win::open_with_dialog(&p));
             }
@@ -553,11 +559,17 @@ pub fn run(app: &mut ZxrawApp, cmd: Cmd, _ctx: &egui::Context) {
             let target = app.pane().action_targets().into_iter().next();
             let choice = *app.settings.terminal;
             let elevated = cmd == Cmd::OpenTerminalAdmin;
+            let automated = app.testhook.active();
             let (tx, ctx) = (app.ops.tx.clone(), app.ops.ctx.clone());
             // Off the UI thread: probing the folder and starting the shell can block.
             std::thread::spawn(move || {
                 let folder = target.filter(|t| t.is_dir()).unwrap_or(dir);
-                if let Err(e) = crate::terminal::open(choice, &folder, elevated) {
+                let result = if cfg!(target_os = "linux") && !automated && !elevated {
+                    forge_win::shell::open_in_terminal(&folder).map_err(|e| e.to_string())
+                } else {
+                    crate::terminal::open(choice, &folder, elevated).map(|_| ())
+                };
+                if let Err(e) = result {
                     let _ = tx.send(Event::Error(format!("Open terminal failed: {e}")));
                     ctx.request_repaint();
                 }
@@ -2062,6 +2074,8 @@ pub fn modals(app: &mut ZxrawApp, ui: &mut Ui) {
     crate::archive_ui::password_modal(app, ui.ctx());
     crate::archive_extract::windows(app, ui.ctx());
     crate::sidebar::network::dialog(app, ui.ctx());
+    crate::sidebar::trash_ui::window(app, ui.ctx());
+    crate::shell_actions::open_with_window(app, ui.ctx());
     crate::ops_ui::jobs_window(app, ui.ctx());
     crate::ops_ui::progress_popup(app, ui.ctx());
     crate::search_ui::window(app, ui.ctx());

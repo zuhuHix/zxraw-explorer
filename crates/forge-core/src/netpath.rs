@@ -54,16 +54,156 @@ fn drive_letter(path: &Path) -> Option<char> {
         .then(|| (b[0] as char).to_ascii_uppercase())
 }
 
-/// Is `path` on a network location: a UNC path or a drive letter mapped to a share?
+/// Is `path` on a network location: a UNC path, a Windows drive letter mapped to a share,
+/// or on Linux a path inside GVFS (`$XDG_RUNTIME_DIR/gvfs/...`) or a mounted network
+/// filesystem (`cifs`, `smb3`, `nfs`, `nfs4`, `fuse.sshfs`, `fuse.rclone`)?
 ///
 /// Background work uses this to pick gentler concurrency, and the UI to avoid file calls
-/// on its own thread. UNC paths are recognised lexically; only a drive letter asks
-/// `GetDriveTypeW`, which in practice answers locally.
+/// on its own thread. UNC paths and GVFS paths are recognised lexically; Linux mount roots
+/// are cached from `/proc/self/mountinfo` with a short TTL.
 pub fn is_network_path(path: &Path) -> bool {
     if is_unc(path) {
         return true;
     }
+    #[cfg(target_os = "linux")]
+    if is_linux_network_path(path) {
+        return true;
+    }
     drive_letter(path).is_some_and(is_remote_drive)
+}
+
+#[cfg(target_os = "linux")]
+fn is_linux_network_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let runtime_gvfs = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|d| d.join("gvfs"));
+    if is_gvfs_mount_path(path, runtime_gvfs.as_deref()) {
+        return true;
+    }
+    linux_network_mount_roots()
+        .iter()
+        .any(|root| path.starts_with(root))
+}
+
+/// True when `path` is strictly inside the GVFS FUSE mount root (either `$XDG_RUNTIME_DIR/gvfs`
+/// or `/run/user/<uid>/gvfs/<mount>`). Pure lexical check.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn is_gvfs_mount_path(path: &Path, gvfs_root: Option<&Path>) -> bool {
+    if let Some(root) = gvfs_root
+        && path.starts_with(root)
+        && path != root
+    {
+        return true;
+    }
+    // Also recognise `/run/user/<numeric-uid>/gvfs/<entry>` when XDG_RUNTIME_DIR is unset.
+    if let Ok(rest) = path.strip_prefix("/run/user") {
+        let mut comps = rest.components();
+        let uid_ok = comps
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+        let gvfs_ok = comps
+            .next()
+            .is_some_and(|c| c.as_os_str() == std::ffi::OsStr::new("gvfs"));
+        let has_child = comps.next().is_some();
+        if uid_ok && gvfs_ok && has_child {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses network filesystem mount points (`cifs`, `smb3`, `nfs`, `nfs4`, `fuse.sshfs`,
+/// `fuse.rclone`) from `/proc/self/mountinfo` bytes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_linux_network_mounts(mountinfo: &[u8]) -> Vec<PathBuf> {
+    const NET_FS: &[&str] = &["cifs", "smb3", "nfs", "nfs4", "fuse.sshfs", "fuse.rclone"];
+    let mut out = Vec::new();
+    for line in mountinfo.split(|&b| b == b'\n') {
+        let fields: Vec<&[u8]> = line
+            .split(|b| b.is_ascii_whitespace())
+            .filter(|f| !f.is_empty())
+            .collect();
+        let Some(sep_rel) = fields.get(6..).and_then(|s| s.iter().position(|f| *f == b"-")) else {
+            continue;
+        };
+        let sep = 6 + sep_rel;
+        let Some(fs_bytes) = fields.get(sep + 1) else {
+            continue;
+        };
+        let Ok(fs) = std::str::from_utf8(fs_bytes) else {
+            continue;
+        };
+        if !NET_FS.contains(&fs) {
+            continue;
+        }
+        let mp = unescape_mount_bytes(fields[4]);
+        if !mp.as_os_str().is_empty() {
+            out.push(mp);
+        }
+    }
+    out
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn unescape_mount_bytes(b: &[u8]) -> PathBuf {
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && i + 4 <= b.len()
+            && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
+        {
+            let value = (b[i + 1] - b'0') as u32 * 64
+                + (b[i + 2] - b'0') as u32 * 8
+                + (b[i + 3] - b'0') as u32;
+            if value <= 255 {
+                out.push(value as u8);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(OsString::from_vec(out))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(&out).into_owned())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_network_mount_roots() -> Vec<PathBuf> {
+    use parking_lot::Mutex;
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    const TTL: Duration = Duration::from_secs(5);
+    static CACHE: OnceLock<Mutex<(Instant, Vec<PathBuf>)>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| {
+        let roots = std::fs::read("/proc/self/mountinfo")
+            .map(|b| parse_linux_network_mounts(&b))
+            .unwrap_or_default();
+        Mutex::new((Instant::now(), roots))
+    });
+    let mut guard = lock.lock();
+    if guard.0.elapsed() >= TTL {
+        if let Ok(bytes) = std::fs::read("/proc/self/mountinfo") {
+            guard.1 = parse_linux_network_mounts(&bytes);
+        }
+        guard.0 = Instant::now();
+    }
+    guard.1.clone()
 }
 
 #[cfg(windows)]
@@ -343,5 +483,38 @@ mod tests {
         assert!(is_login_error_code(1326));
         assert!(!is_login_error_code(53));
         assert!(is_network_error(&std::io::Error::from_raw_os_error(67)));
+    }
+
+    #[test]
+    fn gvfs_and_linux_network_mounts_are_recognised() {
+        let gvfs = Path::new("/run/user/1000/gvfs");
+        assert!(is_gvfs_mount_path(
+            Path::new("/run/user/1000/gvfs/smb-share:server=nas,share=photos/a.jpg"),
+            Some(gvfs)
+        ));
+        assert!(is_gvfs_mount_path(
+            Path::new("/run/user/1000/gvfs/sftp:host=box"),
+            Some(gvfs)
+        ));
+        assert!(!is_gvfs_mount_path(gvfs, Some(gvfs)));
+        assert!(!is_gvfs_mount_path(Path::new("/home/zuhu/Photos"), Some(gvfs)));
+
+        let sample = b"\
+25 1 8:2 / / rw - ext4 /dev/sda2 rw
+37 25 0:60 / /mnt/nas rw - nfs4 nas:/export rw
+38 25 0:61 / /mnt/my\\040share rw - cifs //nas/Media rw
+39 25 0:62 / /home/zuhu/Remote rw - fuse.sshfs user@box:/srv rw
+40 25 0:63 / /mnt/cloud rw - fuse.rclone remote: rw
+";
+        let roots = parse_linux_network_mounts(sample);
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from("/mnt/nas"),
+                PathBuf::from("/mnt/my share"),
+                PathBuf::from("/home/zuhu/Remote"),
+                PathBuf::from("/mnt/cloud"),
+            ]
+        );
     }
 }

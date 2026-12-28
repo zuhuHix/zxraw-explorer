@@ -18,8 +18,9 @@ use std::path::{Path, PathBuf};
 
 use super::{
     DeleteFailure, DeleteObserver, DeleteProgress, DeleteReport, DeleteStage, ItemIdentity, Mode,
-    Throttle, is_gone, refuses_permanent_delete,
+    RestoreOutcome, Throttle, TrashEntry, TrashSummary, is_gone, refuses_permanent_delete,
 };
+use crate::{Result as WinResult, WinError};
 
 /// Where the trashes are. Read from the process at call time by [`Env::from_process`];
 /// tests build their own so they never reach the user's trash.
@@ -1431,6 +1432,416 @@ fn mount_point_in(mountinfo: impl AsRef<[u8]>, dir: &Path) -> Option<PathBuf> {
     crate::drives::linux::mount_for_path(&mounts, dir).map(|m| m.mount_point.clone())
 }
 
+// ---------------------------------------------------------------------------------------
+// Trash inspection, restore & empty (freedesktop.org Trash spec 1.0)
+// ---------------------------------------------------------------------------------------
+
+/// Home trash `files/` folder if `$XDG_DATA_HOME` or `$HOME` is set.
+pub(super) fn home_trash_files_dir() -> Option<PathBuf> {
+    home_trash_dir(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
+        .map(|d| d.join("files"))
+}
+
+/// Parses a `.trashinfo` file's contents into `(original_absolute_path, deletion_date)`.
+///
+/// Relative `Path=` values are resolved against `topdir` (for mount-level trashes) or `home`
+/// (for the home trash). Any `..` component, empty path, or NUL byte is rejected.
+pub(super) fn parse_trashinfo(
+    text: &str,
+    topdir: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<(PathBuf, Option<String>)> {
+    let mut in_section = false;
+    let mut raw_path: Option<&str> = None;
+    let mut deletion_date: Option<String> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_start_matches('\u{feff}').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = line == "[Trash Info]";
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some(val) = line.strip_prefix("Path=") {
+            if raw_path.is_none() {
+                raw_path = Some(val.trim());
+            }
+        } else if let Some(val) = line.strip_prefix("DeletionDate=")
+            && deletion_date.is_none()
+        {
+            let d = val.trim();
+            if !d.is_empty() {
+                deletion_date = Some(d.to_string());
+            }
+        }
+    }
+
+    let encoded = raw_path.filter(|p| !p.is_empty())?;
+    let decoded = decode(encoded);
+    if decoded.is_empty() || decoded.contains(&0) {
+        return None;
+    }
+    let path = PathBuf::from(OsString::from_vec(decoded));
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let resolved = if path.is_absolute() {
+        path
+    } else if let Some(base) = topdir.or(home) {
+        base.join(path)
+    } else {
+        return None;
+    };
+    if !resolved.is_absolute() {
+        return None;
+    }
+    Some((resolved, deletion_date))
+}
+
+/// Reads `<trash>/directorysizes` into a map of `trash_name -> bytes`.
+fn read_directorysizes(trash: &Path) -> std::collections::HashMap<OsString, u64> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(text) = fs::read_to_string(trash.join("directorysizes")) else {
+        return map;
+    };
+    for line in text.lines() {
+        let mut parts = line.splitn(3, ' ');
+        let (Some(size_s), Some(_mtime), Some(encoded_name)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if let Ok(size) = size_s.parse::<u64>() {
+            let name = OsString::from_vec(decode(encoded_name));
+            map.insert(name, size);
+        }
+    }
+    map
+}
+
+/// Removes `name` from `<trash>/directorysizes` if present.
+fn prune_dir_size(trash: &Path, name: &OsStr) {
+    let file = trash.join("directorysizes");
+    let Ok(old) = fs::read_to_string(&file) else {
+        return;
+    };
+    let encoded = encode_name(name.as_bytes());
+    let mut out = String::new();
+    let mut changed = false;
+    for line in old.lines() {
+        let mut parts = line.splitn(3, ' ');
+        if let (Some(_), Some(_), Some(entry)) = (parts.next(), parts.next(), parts.next())
+            && entry == encoded
+        {
+            changed = true;
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !changed {
+        return;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let tmp = trash.join(format!(
+        ".directorysizes.{}.{nanos}.tmp",
+        std::process::id()
+    ));
+    let write = (|| {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(out.as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&tmp, &file)
+    })();
+    if write.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+/// Discovers all existing user trash directories: `(trash_dir, optional_mount_topdir)`.
+fn discover_trash_dirs() -> Vec<(PathBuf, Option<PathBuf>)> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<(u64, u64)> = HashSet::new();
+    let mut push_if_valid = |dir: PathBuf, topdir: Option<PathBuf>| {
+        if let Ok(md) = fs::metadata(&dir)
+            && md.is_dir()
+            && seen.insert((md.dev(), md.ino()))
+        {
+            out.push((dir, topdir));
+        }
+    };
+
+    if let Some(home_trash) =
+        home_trash_dir(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
+    {
+        push_if_valid(home_trash, None);
+    }
+
+    // SAFETY: getuid cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Ok(bytes) = fs::read("/proc/self/mountinfo") {
+        let all = crate::drives::linux::parse_mountinfo(&bytes);
+        for m in crate::drives::linux::visible_mounts(&all, home.as_deref()) {
+            let shared = m.mount_point.join(".Trash");
+            if let Ok(md) = fs::symlink_metadata(&shared)
+                && md.is_dir()
+                && md.mode() & libc::S_ISVTX != 0
+            {
+                let mine = shared.join(uid.to_string());
+                if let Ok(mmd) = fs::symlink_metadata(&mine)
+                    && mmd.is_dir()
+                    && mmd.uid() == uid
+                {
+                    push_if_valid(mine, Some(m.mount_point.clone()));
+                }
+            }
+            let own = m.mount_point.join(format!(".Trash-{uid}"));
+            if let Ok(omd) = fs::symlink_metadata(&own)
+                && omd.is_dir()
+                && omd.uid() == uid
+            {
+                push_if_valid(own, Some(m.mount_point));
+            }
+        }
+    }
+    out
+}
+
+/// Lists trash entries inside the given `(trash_dir, topdir)` directories. Testable without
+/// touching the user's real trash.
+pub(super) fn list_trash_in(
+    trashes: &[(PathBuf, Option<PathBuf>)],
+    home: Option<&Path>,
+) -> Vec<TrashEntry> {
+    let mut entries = Vec::new();
+    for (trash_dir, topdir) in trashes {
+        let info_dir = trash_dir.join("info");
+        let files_dir = trash_dir.join("files");
+        let Ok(rd) = fs::read_dir(&info_dir) else {
+            continue;
+        };
+        let dir_sizes = read_directorysizes(trash_dir);
+        for ent in rd.flatten() {
+            let fname = ent.file_name();
+            let raw = fname.as_bytes();
+            let Some(stem) = raw.strip_suffix(b".trashinfo") else {
+                continue;
+            };
+            if stem.is_empty() {
+                continue;
+            }
+            let trash_name = OsString::from_vec(stem.to_vec());
+            let trashed_path = files_dir.join(&trash_name);
+            let Ok(md) = fs::symlink_metadata(&trashed_path) else {
+                continue;
+            };
+            let info_path = ent.path();
+            let Ok(text) = fs::read_to_string(&info_path) else {
+                continue;
+            };
+            let Some((original_path, deletion_date)) =
+                parse_trashinfo(&text, topdir.as_deref(), home)
+            else {
+                continue;
+            };
+            let is_dir = md.is_dir();
+            let size_bytes = if is_dir {
+                dir_sizes.get(&trash_name).copied().unwrap_or(0)
+            } else {
+                md.len()
+            };
+            let name = original_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| trash_name.to_string_lossy().into_owned());
+            entries.push(TrashEntry {
+                name,
+                trashed_path,
+                info_path,
+                trash_dir: trash_dir.clone(),
+                original_path,
+                deletion_date,
+                is_dir,
+                size_bytes,
+            });
+        }
+    }
+    // Newest deleted first, then name ascending.
+    entries.sort_by(|a, b| {
+        b.deletion_date
+            .cmp(&a.deletion_date)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    entries
+}
+
+pub(super) fn list_trash_entries() -> WinResult<Vec<TrashEntry>> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let trashes = discover_trash_dirs();
+    Ok(list_trash_in(&trashes, home.as_deref()))
+}
+
+pub(super) fn trash_summary() -> TrashSummary {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let trashes = discover_trash_dirs();
+    let entries = list_trash_in(&trashes, home.as_deref());
+    let total_bytes = entries.iter().map(|e| e.size_bytes).sum();
+    TrashSummary {
+        count: entries.len(),
+        total_bytes,
+    }
+}
+
+/// Restores `entry` to `destination` safely:
+/// 1. Validates `destination` is absolute with no `..` components.
+/// 2. Checks that `destination` does not already exist (`symlink_metadata`).
+/// 3. Creates missing parent directories safely.
+/// 4. Moves the trashed payload using `rename_noreplace` (`renameat2(RENAME_NOREPLACE)`).
+/// 5. Removes `.trashinfo` and updates `directorysizes` only after the move succeeds.
+pub(super) fn restore_trash_entry_to(
+    entry: &TrashEntry,
+    destination: &Path,
+) -> WinResult<RestoreOutcome> {
+    if !destination.is_absolute()
+        || destination
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(WinError::Invalid(format!(
+            "cannot restore to unsafe path {}",
+            destination.display()
+        )));
+    }
+    if fs::symlink_metadata(&entry.trashed_path).is_err() {
+        return Err(WinError::Io {
+            op: "restore from Trash",
+            path: entry.trashed_path.clone(),
+            source: io::Error::new(io::ErrorKind::NotFound, "trashed item no longer exists"),
+        });
+    }
+    if fs::symlink_metadata(destination).is_ok() {
+        return Ok(RestoreOutcome::Conflict(destination.to_path_buf()));
+    }
+    if let Some(parent) = destination.parent()
+        && !parent.as_os_str().is_empty()
+        && fs::symlink_metadata(parent).is_err()
+    {
+        fs::create_dir_all(parent).map_err(|source| WinError::Io {
+            op: "create parent folder for restore",
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    match rename_noreplace(&entry.trashed_path, destination) {
+        Ok(()) => {
+            let _ = fs::remove_file(&entry.info_path);
+            if entry.is_dir
+                && let Some(trash_name) = entry.trashed_path.file_name()
+            {
+                prune_dir_size(&entry.trash_dir, trash_name);
+            }
+            Ok(RestoreOutcome::Restored(destination.to_path_buf()))
+        }
+        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+            Ok(RestoreOutcome::Conflict(destination.to_path_buf()))
+        }
+        Err(source) => Err(WinError::Io {
+            op: "restore from Trash",
+            path: destination.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Permanently deletes a single trashed item using the safe handle-based deleter.
+pub(super) fn delete_trash_entry_permanently(entry: &TrashEntry) -> WinResult<()> {
+    let outcome = destroy_checked(
+        Mode::Permanent,
+        &entry.trashed_path,
+        &Check::None,
+        &mut |_| true,
+    );
+    if outcome.gone {
+        let _ = fs::remove_file(&entry.info_path);
+        if entry.is_dir
+            && let Some(trash_name) = entry.trashed_path.file_name()
+        {
+            prune_dir_size(&entry.trash_dir, trash_name);
+        }
+        Ok(())
+    } else {
+        let why = outcome
+            .error
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "could not delete trashed item".into());
+        Err(WinError::NotDeleted(format!(
+            "{}: {why}",
+            entry.name
+        )))
+    }
+}
+
+/// Empties all entries in `trashes` permanently. Testable against temp trash dirs.
+pub(super) fn empty_trash_in(
+    trashes: &[(PathBuf, Option<PathBuf>)],
+    home: Option<&Path>,
+) -> DeleteReport {
+    let entries = list_trash_in(trashes, home);
+    let mut report = DeleteReport::default();
+    for entry in &entries {
+        let outcome = destroy_checked(
+            Mode::Permanent,
+            &entry.trashed_path,
+            &Check::None,
+            &mut |_| true,
+        );
+        if outcome.gone {
+            let _ = fs::remove_file(&entry.info_path);
+            report.done.push(entry.trashed_path.clone());
+        } else {
+            let why = outcome
+                .error
+                .unwrap_or_else(|| DeleteFailure::Other("could not delete trashed item".into()));
+            report.failed.push((entry.trashed_path.clone(), why));
+        }
+    }
+    // Also clean orphan files/infos/directorysizes in trashes that had no failures.
+    if report.failed.is_empty() {
+        for (trash_dir, _) in trashes {
+            let _ = fs::remove_file(trash_dir.join("directorysizes"));
+            if let Ok(rd) = fs::read_dir(trash_dir.join("info")) {
+                for ent in rd.flatten() {
+                    let _ = fs::remove_file(ent.path());
+                }
+            }
+        }
+    }
+    report
+}
+
+pub(super) fn empty_trash() -> WinResult<DeleteReport> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let trashes = discover_trash_dirs();
+    Ok(empty_trash_in(&trashes, home.as_deref()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2553,5 +2964,95 @@ mod tests {
         );
         assert!(p.is_dir() && fs::read_dir(p).unwrap().next().is_none());
         assert!(m.contains("staging folder was left behind"), "{m}");
+    }
+
+    #[test]
+    fn parse_trashinfo_handles_absolute_relative_encoded_and_rejects_traversal() {
+        let abs = "[Trash Info]\nPath=/home/u/My%20Docs/Caf%C3%A9.txt\nDeletionDate=2026-12-28T14:22:10\n";
+        let (p, dt) = parse_trashinfo(abs, None, Some(Path::new("/home/u"))).unwrap();
+        assert_eq!(p, PathBuf::from("/home/u/My Docs/Café.txt"));
+        assert_eq!(dt.as_deref(), Some("2026-12-28T14:22:10"));
+
+        let rel = "[Trash Info]\nPath=Photos/IMG%2001.CR3\nDeletionDate=2026-12-28T10:00:00\n";
+        let (p, _) = parse_trashinfo(rel, Some(Path::new("/mnt/disk")), None).unwrap();
+        assert_eq!(p, PathBuf::from("/mnt/disk/Photos/IMG 01.CR3"));
+
+        // Reject missing header, missing path, `..` traversal, and NUL bytes.
+        for bad in [
+            "Path=/tmp/a\n",
+            "[Trash Info]\nDeletionDate=2026-12-28T10:00:00\n",
+            "[Trash Info]\nPath=/home/u/../etc/passwd\n",
+            "[Trash Info]\nPath=/tmp/a%00b\n",
+        ] {
+            assert!(
+                parse_trashinfo(bad, None, Some(Path::new("/home/u"))).is_none(),
+                "{bad:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn list_restore_conflict_and_empty_trash_work_safely() {
+        let fx = Fixture::new();
+        let f1 = fx.file("nested/dir/photo.jpg", b"jpeg-bytes");
+        let f2 = fx.file("keep/doc.txt", b"original-doc");
+        fx.file("folder/child.bin", b"12345");
+        let folder = fx.root().join("folder");
+
+        let rep = recycle(&fx.env(), &[f1.clone(), f2.clone(), folder.clone()]);
+        assert_eq!(rep.done.len(), 3, "{rep:?}");
+        assert!(!f1.exists() && !f2.exists() && !folder.exists());
+
+        // Delete the original parent directory of f1 to verify restore recreates it safely.
+        fs::remove_dir_all(fx.root().join("nested")).unwrap();
+
+        let trashes = vec![(fx.trash(), None)];
+        let items = list_trash_in(&trashes, Some(fx.root()));
+        assert_eq!(items.len(), 3, "{items:?}");
+
+        let photo = items.iter().find(|e| e.name == "photo.jpg").unwrap();
+        assert!(!photo.is_dir);
+        assert_eq!(photo.size_bytes, 10);
+        assert!(photo.deletion_date.is_some());
+        let expected_f1 = fs::canonicalize(fx.root()).unwrap().join("nested/dir/photo.jpg");
+        assert_eq!(photo.original_path, expected_f1);
+
+        // Restore photo.jpg -> recreates nested/dir and removes its .trashinfo.
+        assert_eq!(
+            restore_trash_entry_to(photo, &photo.original_path).unwrap(),
+            RestoreOutcome::Restored(expected_f1.clone())
+        );
+        assert_eq!(fs::read(&expected_f1).unwrap(), b"jpeg-bytes");
+        assert!(!photo.info_path.exists());
+        assert!(!photo.trashed_path.exists());
+
+        // Plant a newer file at f2's original path -> restore must report Conflict & NOT overwrite!
+        let doc = items.iter().find(|e| e.name == "doc.txt").unwrap();
+        fs::write(&f2, b"newer-content").unwrap();
+        assert_eq!(
+            restore_trash_entry_to(doc, &doc.original_path).unwrap(),
+            RestoreOutcome::Conflict(doc.original_path.clone())
+        );
+        assert_eq!(fs::read(&f2).unwrap(), b"newer-content");
+        assert!(doc.trashed_path.exists() && doc.info_path.exists());
+
+        // Restore doc to an alternate path succeeds cleanly.
+        let alt = fx.root().join("keep/doc-restored.txt");
+        assert_eq!(
+            restore_trash_entry_to(doc, &alt).unwrap(),
+            RestoreOutcome::Restored(alt.clone())
+        );
+        assert_eq!(fs::read(&alt).unwrap(), b"original-doc");
+        assert!(!doc.info_path.exists());
+
+        // Empty the remaining trashed folder -> gone + directorysizes cleaned.
+        let left = list_trash_in(&trashes, Some(fx.root()));
+        assert_eq!(left.len(), 1);
+        assert!(left[0].is_dir);
+        let emptied = empty_trash_in(&trashes, Some(fx.root()));
+        assert_eq!(emptied.done.len(), 1);
+        assert!(emptied.failed.is_empty());
+        assert!(list_trash_in(&trashes, Some(fx.root())).is_empty());
+        assert!(!fx.trash().join("directorysizes").exists());
     }
 }

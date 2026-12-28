@@ -47,6 +47,66 @@ pub struct DriveInfo {
     /// False if the drive timed out or was not ready. Such drives still appear in the list
     /// so the UI can show them as unavailable.
     pub available: bool,
+    /// Underlying block device or network source (e.g. `/dev/sdb1`, `//nas/share`), when known.
+    pub device: Option<String>,
+    /// GVFS mount URI (e.g. `smb://nas/photos/`, `sftp://host/`, `mtp://...`), when mounted via GVFS.
+    pub mount_uri: Option<String>,
+    /// True when the mount can be unmounted from the sidebar.
+    pub can_unmount: bool,
+    /// True when the drive supports safe eject / power-off (removable USB / optical drives).
+    pub can_eject: bool,
+    /// False when a removable device/partition is plugged in but not mounted yet (click to mount).
+    pub mounted: bool,
+}
+
+/// Result of safely unmounting or ejecting a drive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnmountOutcome {
+    /// The filesystem or GVFS share was unmounted.
+    Unmounted,
+    /// The filesystem was unmounted and the removable device was powered off / ejected.
+    Ejected,
+}
+
+/// Mounts a present-but-unmounted removable block device (`/dev/sdb1`) or GVFS activation URI
+/// (`mtp://...`, `gphoto2://...`) on Linux and returns its mounted local path.
+#[cfg(target_os = "linux")]
+pub fn mount_drive(
+    device: Option<&str>,
+    activation_uri: Option<&str>,
+) -> crate::Result<PathBuf> {
+    linux::mount_drive(device, activation_uri)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn mount_drive(
+    _device: Option<&str>,
+    _activation_uri: Option<&str>,
+) -> crate::Result<PathBuf> {
+    Err(crate::WinError::Unsupported)
+}
+
+/// Safely unmounts (and when `eject` is true, powers off / ejects) a drive or GVFS mount.
+///
+/// Runs external tools directly via argument vectors (never a shell) with bounded timeouts.
+#[cfg(target_os = "linux")]
+pub fn unmount_drive(
+    root: &std::path::Path,
+    mount_uri: Option<&str>,
+    device: Option<&str>,
+    eject: bool,
+) -> crate::Result<UnmountOutcome> {
+    linux::unmount_drive(root, mount_uri, device, eject)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn unmount_drive(
+    _root: &std::path::Path,
+    _mount_uri: Option<&str>,
+    _device: Option<&str>,
+    _eject: bool,
+) -> crate::Result<UnmountOutcome> {
+    Err(crate::WinError::Unsupported)
 }
 
 /// Lists logical drives with their type, label, file system, serial and space.
@@ -101,6 +161,11 @@ pub fn list_drives() -> Vec<DriveInfo> {
                 total_bytes: None,
                 free_bytes: None,
                 available: false,
+                device: None,
+                mount_uri: None,
+                can_unmount: false,
+                can_eject: false,
+                mounted: true,
             })
         })
         .collect()
@@ -215,6 +280,11 @@ fn query_drive(root: &PathBuf) -> DriveInfo {
         total_bytes,
         free_bytes,
         available: kind != DriveKind::NoRootDir,
+        device: None,
+        mount_uri: None,
+        can_unmount: false,
+        can_eject: false,
+        mounted: true,
     }
 }
 

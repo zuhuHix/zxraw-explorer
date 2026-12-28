@@ -273,6 +273,20 @@ pub fn open_with_dialog(_path: &Path) -> Result<()> {
     Err(WinError::Unsupported)
 }
 
+/// Opens a terminal emulator in `dir` on Linux, respecting `$TERMINAL`, Cinnamon/GNOME/MATE
+/// default-terminal `gsettings`, and common Arch/Linux emulators (`kitty`, `alacritty`,
+/// `ghostty`, `foot`, `wezterm`, `ptyxis`, `gnome-terminal`, `konsole`, `xfce4-terminal`, …).
+/// Never runs through a shell.
+#[cfg(target_os = "linux")]
+pub fn open_in_terminal(dir: &Path) -> Result<()> {
+    linux::open_in_terminal(dir)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn open_in_terminal(_dir: &Path) -> Result<()> {
+    Err(WinError::Unsupported)
+}
+
 /// Shows the Explorer Properties dialog for `path`.
 #[cfg(windows)]
 pub fn show_properties(path: &Path) -> Result<()> {
@@ -815,6 +829,178 @@ pub(crate) mod linux {
         }
     }
 
+    /// Ordered fallback list of Linux terminal emulators (Arch, Cinnamon, GNOME, KDE, XFCE,
+    /// Wayland & X11).
+    const LINUX_TERMINALS: &[&str] = &[
+        "x-terminal-emulator",
+        "ghostty",
+        "kitty",
+        "alacritty",
+        "wezterm",
+        "foot",
+        "ptyxis",
+        "kgx",
+        "gnome-terminal",
+        "konsole",
+        "xfce4-terminal",
+        "mate-terminal",
+        "tilix",
+        "terminator",
+        "lxterminal",
+        "urxvt",
+        "xterm",
+    ];
+
+    /// Parses a `gsettings get ...` quoted string like `'kitty'` or `'/usr/bin/alacritty'`.
+    pub(crate) fn parse_gsettings_exec(stdout: &str) -> Option<String> {
+        let token = stdout
+            .trim()
+            .trim_matches('\'')
+            .trim_matches('"')
+            .split_whitespace()
+            .next()?;
+        (!token.is_empty() && !token.chars().any(char::is_control)).then(|| token.to_string())
+    }
+
+    /// Reads the desktop's configured default terminal (Cinnamon, GNOME, MATE) via `gsettings`
+    /// with a short bounded timeout.
+    fn gsettings_terminal() -> Option<String> {
+        const SCHEMAS: &[&str] = &[
+            "org.cinnamon.desktop.default-applications.terminal",
+            "org.gnome.desktop.default-applications.terminal",
+            "org.mate.applications-terminal",
+        ];
+        for schema in SCHEMAS {
+            if let Ok((true, stdout, _)) = crate::drives::linux::run_cmd_timeout(
+                "gsettings",
+                &["get", schema, "exec"],
+                Duration::from_millis(600),
+            ) && let Some(exec) = parse_gsettings_exec(&stdout)
+            {
+                return Some(exec);
+            }
+        }
+        None
+    }
+
+    fn resolve_program_in(name: &str, path_dirs: &[PathBuf]) -> Option<PathBuf> {
+        let p = Path::new(name);
+        if p.is_absolute() {
+            return p.is_file().then(|| p.to_path_buf());
+        }
+        path_dirs
+            .iter()
+            .map(|d| d.join(name))
+            .find(|cand| cand.is_file())
+    }
+
+    /// Selects the terminal emulator executable from `$TERMINAL`, desktop `gsettings`, or
+    /// [`LINUX_TERMINALS`] on `$PATH`.
+    pub(crate) fn select_terminal_in(
+        env_terminal: Option<&str>,
+        desktop_default: Option<&str>,
+        path_dirs: &[PathBuf],
+    ) -> Option<PathBuf> {
+        for cand in [env_terminal, desktop_default].into_iter().flatten() {
+            if let Some(word) = cand.split_whitespace().next().filter(|w| !w.is_empty())
+                && let Some(found) = resolve_program_in(word, path_dirs)
+            {
+                return Some(found);
+            }
+        }
+        LINUX_TERMINALS
+            .iter()
+            .find_map(|name| resolve_program_in(name, path_dirs))
+    }
+
+    /// Builds working-directory argument vectors for known Linux terminal emulators.
+    pub(crate) fn terminal_dir_args(emulator: &str, dir: &Path) -> Vec<std::ffi::OsString> {
+        use std::ffi::OsString;
+        let base = emulator.split('.').next().unwrap_or(emulator);
+        let dir_os = dir.as_os_str();
+        let eq_flag = |prefix: &str| {
+            let mut s = OsString::from(prefix);
+            s.push(dir_os);
+            vec![s]
+        };
+        match base {
+            "gnome-terminal"
+            | "mate-terminal"
+            | "xfce4-terminal"
+            | "lxterminal"
+            | "tilix"
+            | "terminator"
+            | "ghostty" => eq_flag("--working-directory="),
+            "kitty" => vec![OsString::from("--directory"), dir_os.to_os_string()],
+            "alacritty" | "foot" | "ptyxis" | "kgx" => {
+                vec![OsString::from("--working-directory"), dir_os.to_os_string()]
+            }
+            "konsole" => vec![OsString::from("--workdir"), dir_os.to_os_string()],
+            "wezterm" => vec![
+                OsString::from("start"),
+                OsString::from("--cwd"),
+                dir_os.to_os_string(),
+            ],
+            "urxvt" | "rxvt" => vec![OsString::from("-cd"), dir_os.to_os_string()],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Launches the user's preferred Linux terminal emulator in `dir`, detached & reaped.
+    pub(crate) fn open_in_terminal(dir: &Path) -> Result<()> {
+        let dir = absolute(dir);
+        if !dir.is_dir() {
+            return Err(io_error(
+                "open terminal",
+                &dir,
+                io::Error::new(io::ErrorKind::NotFound, "folder does not exist"),
+            ));
+        }
+        let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|p| {
+                std::env::split_paths(&p)
+                    .filter(|d| d.is_absolute())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let env_term = std::env::var("TERMINAL").ok();
+        let desktop_term = if env_term.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            None
+        } else {
+            gsettings_terminal()
+        };
+        let Some(exe) = select_terminal_in(
+            env_term.as_deref(),
+            desktop_term.as_deref(),
+            &path_dirs,
+        ) else {
+            return Err(WinError::Invalid(
+                "No terminal emulator found. Set TERMINAL or install kitty, alacritty, ghostty, \
+                 gnome-terminal, konsole, xfce4-terminal or xterm."
+                    .into(),
+            ));
+        };
+        let resolved = std::fs::canonicalize(&exe).ok();
+        let args = [Some(exe.as_path()), resolved.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.file_name())
+            .map(|n| terminal_dir_args(&n.to_string_lossy(), &dir))
+            .find(|a| !a.is_empty())
+            .unwrap_or_default();
+        let mut cmd = Command::new(&exe);
+        cmd.args(&args)
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = cmd
+            .spawn()
+            .map_err(|source| io_error("open terminal", &exe, source))?;
+        reap(child, "terminal");
+        Ok(())
+    }
+
     /// The XDG user folders that exist, in the Windows list's order: Desktop, Downloads,
     /// Documents, Pictures, Videos, Music, then Home.
     pub(crate) fn known_folders() -> Vec<(String, PathBuf)> {
@@ -1080,6 +1266,44 @@ pub(crate) mod linux {
                     other => panic!("expected NotFound, got {other:?}"),
                 }
             }
+        }
+
+        #[test]
+        fn terminal_selection_respects_env_then_gsettings_then_path_fallbacks() {
+            let d = tempfile::tempdir().unwrap();
+            let bin = d.path();
+            std::fs::write(bin.join("alacritty"), b"").unwrap();
+            std::fs::write(bin.join("kitty"), b"").unwrap();
+            std::fs::write(bin.join("foot"), b"").unwrap();
+
+            assert_eq!(parse_gsettings_exec("'kitty'\n"), Some("kitty".into()));
+            assert_eq!(parse_gsettings_exec("''\n"), None);
+
+            // Cinnamon/GNOME gsettings default beats fallback order.
+            assert_eq!(
+                select_terminal_in(None, Some("foot"), &[bin.to_path_buf()]),
+                Some(bin.join("foot"))
+            );
+            // $TERMINAL beats gsettings.
+            assert_eq!(
+                select_terminal_in(Some("alacritty"), Some("kitty"), &[bin.to_path_buf()]),
+                Some(bin.join("alacritty"))
+            );
+            // Argument vectors per emulator.
+            let dir = Path::new("/tmp/My Shoot");
+            assert_eq!(terminal_dir_args("kitty", dir), ["--directory", "/tmp/My Shoot"]);
+            assert_eq!(
+                terminal_dir_args("ghostty", dir),
+                ["--working-directory=/tmp/My Shoot"]
+            );
+            assert_eq!(
+                terminal_dir_args("wezterm", dir),
+                ["start", "--cwd", "/tmp/My Shoot"]
+            );
+            assert_eq!(
+                terminal_dir_args("foot", dir),
+                ["--working-directory", "/tmp/My Shoot"]
+            );
         }
     }
 }
