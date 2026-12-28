@@ -2630,10 +2630,16 @@ mod tests {
         fs::write(root.join("sub/Bar.txt"), b"upper2").unwrap();
         fs::write(root.join("sub/bar.txt"), b"lower2").unwrap();
 
+        // Use default batch_size (>= 500) so both runs enter `run_parallel_fresh` ->
+        // `flush_prepared_bulk` -> `bulk_insert_fresh_tx`.
         let db = Db::open_in_memory().unwrap();
         let root_id = db.add_index_root(&root).unwrap();
-        let report = Indexer::new(&db).batch_size(2).index_root(root_id).unwrap();
+        let report = Indexer::new(&db).index_root(root_id).unwrap();
         assert_eq!(report.outcome, IndexOutcome::Completed);
+        assert!(
+            db.name_index.lock().valid,
+            "fresh bulk direct path should populate NameIndex directly on COLLATE BINARY"
+        );
         assert!(db.file_by_path(&root.join("Foo.txt")).unwrap().is_some());
         assert!(db.file_by_path(&root.join("foo.txt")).unwrap().is_some());
         assert!(db.file_by_path(&root.join("sub/Bar.txt")).unwrap().is_some());
@@ -2661,13 +2667,18 @@ mod tests {
             })
             .unwrap();
         let nocase_root_id = nocase_db.add_index_root(&root).unwrap();
-        let nocase_report = Indexer::new(&nocase_db)
-            .batch_size(2)
-            .index_root(nocase_root_id)
-            .unwrap();
+        let nocase_report = Indexer::new(&nocase_db).index_root(nocase_root_id).unwrap();
         assert_eq!(nocase_report.outcome, IndexOutcome::Completed);
+        assert!(
+            !nocase_db.name_index.lock().valid,
+            "ConstraintViolation in SAVEPOINT bulk_direct must disable direct mode and fall back"
+        );
         assert_eq!(
             nocase_db.search_str("name:foo.txt", &opts).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            nocase_db.search_str("name:bar.txt", &opts).unwrap().len(),
             1
         );
     }
