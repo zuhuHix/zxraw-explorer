@@ -402,6 +402,59 @@ pub fn save_stem_char_range(name: &str) -> Range<usize> {
     0..total_chars
 }
 
+/// Validates a single filename for `SaveFile` / `SaveFiles`, rejecting empty strings,
+/// `.` / `..`, path separators (`/` or `\`), NUL bytes, and anything that is not a single
+/// normal path component.
+pub fn validate_save_file_name(name: &str) -> Result<&str, String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(format!("Invalid file name: {name:?}"));
+    }
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(name),
+        _ => Err(format!("Invalid file name: {name:?}")),
+    }
+}
+
+/// Resolves target paths for `SaveFiles` inside `dest_dir`, rejecting any entry that could
+/// escape `dest_dir`.
+pub fn resolve_save_files_targets(
+    dest_dir: &Path,
+    save_files: &[String],
+) -> Result<Vec<PathBuf>, String> {
+    if save_files.is_empty() {
+        return Ok(vec![dest_dir.to_path_buf()]);
+    }
+    let mut targets = Vec::with_capacity(save_files.len());
+    for name in save_files {
+        let safe = validate_save_file_name(name)?;
+        targets.push(dest_dir.join(safe));
+    }
+    Ok(targets)
+}
+
+/// Creates a brand-new private file (`O_CREAT | O_EXCL`, mode `0600` on Unix) without
+/// following symlinks and writes `bytes` to it.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    Ok(())
+}
+
 /// CLI entrypoint for `zxraw --file-chooser [--request <json>] [--response <json>]`.
 /// Reads the request JSON from `--request <path>` (or stdin), shows the File Chooser window,
 /// and writes the response JSON to `--response <path>` (or stdout).
@@ -440,7 +493,7 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> anyhow::Result<()> {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            std::fs::write(path, out_json)?;
+            write_private_file(&path, out_json.as_bytes())?;
         }
         None => {
             println!("{out_json}");
@@ -859,12 +912,8 @@ impl ChooserApp {
                     self.status_error = Some("Enter a file name to save.".into());
                     return;
                 }
-                if completed.contains('/')
-                    || (cfg!(windows) && completed.contains('\\'))
-                    || completed == "."
-                    || completed == ".."
-                {
-                    self.status_error = Some("File name cannot contain path separators.".into());
+                if let Err(err) = validate_save_file_name(&completed) {
+                    self.status_error = Some(err);
                     return;
                 }
                 let target = self.current_dir.join(&completed);
@@ -885,20 +934,13 @@ impl ChooserApp {
                     .find(|p| p.is_dir())
                     .cloned()
                     .unwrap_or_else(|| self.current_dir.clone());
-                let targets: Vec<PathBuf> = if self.request.save_files.is_empty() {
-                    vec![dest_dir]
-                } else {
-                    self.request
-                        .save_files
-                        .iter()
-                        .map(|name| {
-                            let safe = Path::new(name)
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| name.clone());
-                            dest_dir.join(safe)
-                        })
-                        .collect()
+                let targets = match resolve_save_files_targets(&dest_dir, &self.request.save_files)
+                {
+                    Ok(targets) => targets,
+                    Err(err) => {
+                        self.status_error = Some(err);
+                        return;
+                    }
                 };
                 let existing: Vec<PathBuf> = targets.iter().filter(|p| p.exists()).cloned().collect();
                 if !existing.is_empty() {
@@ -2332,5 +2374,55 @@ mod tests {
         assert_eq!(save_stem_char_range("README"), 0..6);
         assert_eq!(strip_mnemonic("_Save As"), "Save As");
         assert_eq!(strip_mnemonic("Save __now"), "Save _now");
+    }
+
+    #[test]
+    fn save_files_rejects_path_traversal_and_separators() {
+        let dest = Path::new("/tmp/exports");
+        for bad in ["..", ".", "/", "foo/..", "a/b", "a\\b", "", "bad\0name"] {
+            assert!(
+                validate_save_file_name(bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+            assert!(
+                resolve_save_files_targets(dest, &["ok.png".into(), bad.into()]).is_err(),
+                "expected SaveFiles list containing {bad:?} to be rejected"
+            );
+        }
+
+        let ok = resolve_save_files_targets(dest, &["a.png".into(), "shot #2.jpg".into()]).unwrap();
+        assert_eq!(ok, vec![dest.join("a.png"), dest.join("shot #2.jpg")]);
+        assert_eq!(
+            resolve_save_files_targets(dest, &[]).unwrap(),
+            vec![dest.to_path_buf()]
+        );
+    }
+
+    #[test]
+    fn write_private_file_uses_exclusive_create_and_0600_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("response.json");
+
+        write_private_file(&target, b"{\"response\":0}").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"response\":0}");
+
+        // Second write to the same path must fail (create_new / O_EXCL refuses overwrite and symlinks).
+        let err = write_private_file(&target, b"clobber").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            let victim = tmp.path().join("victim.txt");
+            std::fs::write(&victim, b"untouched").unwrap();
+            let link = tmp.path().join("symlink.json");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            let link_err = write_private_file(&link, b"pwned").unwrap_err();
+            assert_eq!(link_err.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        }
     }
 }

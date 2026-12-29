@@ -57,17 +57,103 @@ pub fn decode_dbus_path_bytes(bytes: &[u8]) -> Option<PathBuf> {
     }
 }
 
-/// Decodes a NUL-terminated D-Bus byte array (`ay`) into a UTF-8 filename string.
+/// Decodes a NUL-terminated D-Bus byte array (`ay`) into a UTF-8 filename string,
+/// rejecting empty values and interior NUL bytes.
 #[cfg(any(target_os = "linux", test))]
 pub fn decode_dbus_name_bytes(bytes: &[u8]) -> Option<String> {
-    let trimmed = match bytes.iter().position(|&b| b == 0) {
-        Some(pos) => &bytes[..pos],
-        None => bytes,
-    };
-    if trimmed.is_empty() {
+    let trimmed = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+    if trimmed.is_empty() || trimmed.contains(&0) {
         return None;
     }
     Some(String::from_utf8_lossy(trimmed).into_owned())
+}
+
+/// Decodes and validates the `files` (`aay`) option for `SaveFiles`, rejecting empty entries,
+/// `.` / `..`, path separators, and interior NUL bytes.
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_save_files_option(raw: &[Vec<u8>]) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for bytes in raw {
+        let name = decode_dbus_name_bytes(bytes)
+            .ok_or_else(|| "SaveFiles entry cannot be empty or contain NUL bytes".to_string())?;
+        crate::file_chooser::validate_save_file_name(&name)?;
+        out.push(name);
+    }
+    Ok(out)
+}
+
+/// RAII guard for a private (`0700` on Unix), unguessable per-request IPC directory.
+#[cfg(any(target_os = "linux", test))]
+struct PrivateIpcDir {
+    path: PathBuf,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl PrivateIpcDir {
+    fn create_in(base: &Path, counter: u64) -> std::io::Result<Self> {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+
+        let pid = std::process::id();
+        for attempt in 0..32u32 {
+            let mut h1 = RandomState::new().build_hasher();
+            h1.write_u32(pid);
+            h1.write_u64(counter);
+            h1.write_u32(attempt);
+            let r1 = h1.finish();
+            let mut h2 = RandomState::new().build_hasher();
+            h2.write_u64(r1);
+            let r2 = h2.finish();
+            let candidate = base.join(format!("zxraw-chooser-{pid}-{r1:016x}{r2:016x}"));
+
+            #[cfg_attr(not(unix), allow(unused_mut))]
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => return Ok(Self { path: candidate }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not create unique private chooser IPC directory",
+        ))
+    }
+
+    fn create(counter: u64) -> std::io::Result<Self> {
+        let base = runtime_ipc_base();
+        Self::create_in(&base, counter)
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Drop for PrivateIpcDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Prefers `$XDG_RUNTIME_DIR` (user-private `0700` tmpfs on Linux) when it is an existing
+/// absolute directory, falling back to `std::env::temp_dir()`.
+#[cfg(any(target_os = "linux", test))]
+fn runtime_ipc_base() -> PathBuf {
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir())
+    {
+        return dir;
+    }
+    std::env::temp_dir()
 }
 
 #[cfg(target_os = "linux")]
@@ -95,7 +181,9 @@ mod linux_impl {
     use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
     use zbus::{ObjectServer, interface};
 
-    use super::{decode_dbus_name_bytes, decode_dbus_path_bytes, resolve_file_manager_uris};
+    use super::{
+        PrivateIpcDir, decode_dbus_path_bytes, parse_save_files_option, resolve_file_manager_uris,
+    };
     use crate::file_chooser::{
         ChooserChoice, FileChooserMode, FileChooserRequest, FileChooserResponse, FileFilter,
         FilterPattern, PORTAL_RESPONSE_CANCELLED, PORTAL_RESPONSE_OTHER,
@@ -153,7 +241,8 @@ mod linux_impl {
             title: String,
             options: HashMap<String, OwnedValue>,
         ) -> zbus::fdo::Result<(u32, HashMap<String, OwnedValue>)> {
-            let req = build_request(FileChooserMode::OpenFile, app_id, title, &options);
+            let req = build_request(FileChooserMode::OpenFile, app_id, title, &options)
+                .map_err(zbus::fdo::Error::InvalidArgs)?;
             run_portal_request(object_server, handle, req).await
         }
 
@@ -166,7 +255,8 @@ mod linux_impl {
             title: String,
             options: HashMap<String, OwnedValue>,
         ) -> zbus::fdo::Result<(u32, HashMap<String, OwnedValue>)> {
-            let req = build_request(FileChooserMode::SaveFile, app_id, title, &options);
+            let req = build_request(FileChooserMode::SaveFile, app_id, title, &options)
+                .map_err(zbus::fdo::Error::InvalidArgs)?;
             run_portal_request(object_server, handle, req).await
         }
 
@@ -179,7 +269,8 @@ mod linux_impl {
             title: String,
             options: HashMap<String, OwnedValue>,
         ) -> zbus::fdo::Result<(u32, HashMap<String, OwnedValue>)> {
-            let req = build_request(FileChooserMode::SaveFiles, app_id, title, &options);
+            let req = build_request(FileChooserMode::SaveFiles, app_id, title, &options)
+                .map_err(zbus::fdo::Error::InvalidArgs)?;
             run_portal_request(object_server, handle, req).await
         }
     }
@@ -304,10 +395,18 @@ mod linux_impl {
         active: &ActiveDialog,
     ) -> FileChooserResponse {
         let id = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let tmp_dir = std::env::temp_dir();
-        let req_path = tmp_dir.join(format!("zxraw-chooser-req-{pid}-{id}.json"));
-        let resp_path = tmp_dir.join(format!("zxraw-chooser-resp-{pid}-{id}.json"));
+        let ipc_dir = match PrivateIpcDir::create(id) {
+            Ok(dir) => dir,
+            Err(e) => {
+                tracing::warn!("could not create private chooser IPC directory: {e}");
+                return FileChooserResponse {
+                    response: PORTAL_RESPONSE_OTHER,
+                    ..FileChooserResponse::cancelled()
+                };
+            }
+        };
+        let req_path = ipc_dir.path().join("request.json");
+        let resp_path = ipc_dir.path().join("response.json");
 
         let Ok(req_json) = serde_json::to_vec(request) else {
             return FileChooserResponse {
@@ -315,7 +414,7 @@ mod linux_impl {
                 ..FileChooserResponse::cancelled()
             };
         };
-        if let Err(e) = std::fs::write(&req_path, req_json) {
+        if let Err(e) = crate::file_chooser::write_private_file(&req_path, &req_json) {
             tracing::warn!("could not write chooser request file: {e}");
             return FileChooserResponse {
                 response: PORTAL_RESPONSE_OTHER,
@@ -327,7 +426,6 @@ mod linux_impl {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!("could not locate current exe for chooser: {e}");
-                let _ = std::fs::remove_file(&req_path);
                 return FileChooserResponse {
                     response: PORTAL_RESPONSE_OTHER,
                     ..FileChooserResponse::cancelled()
@@ -350,7 +448,6 @@ mod linux_impl {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!("could not spawn zxraw --file-chooser: {e}");
-                let _ = std::fs::remove_file(&req_path);
                 return FileChooserResponse {
                     response: PORTAL_RESPONSE_OTHER,
                     ..FileChooserResponse::cancelled()
@@ -364,8 +461,6 @@ mod linux_impl {
                 let mut child = child;
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = std::fs::remove_file(&req_path);
-                let _ = std::fs::remove_file(&resp_path);
                 return FileChooserResponse::cancelled();
             }
             *guard = Some(child);
@@ -394,11 +489,10 @@ mod linux_impl {
             }
         }
 
-        let _ = std::fs::remove_file(&req_path);
         let parsed = std::fs::read_to_string(&resp_path)
             .ok()
             .and_then(|text| serde_json::from_str::<FileChooserResponse>(&text).ok());
-        let _ = std::fs::remove_file(&resp_path);
+        drop(ipc_dir);
 
         if active.cancelled.load(Ordering::SeqCst) {
             return FileChooserResponse::cancelled();
@@ -411,7 +505,7 @@ mod linux_impl {
         app_id: String,
         title: String,
         options: &HashMap<String, OwnedValue>,
-    ) -> FileChooserRequest {
+    ) -> Result<FileChooserRequest, String> {
         let accept_label = options
             .get("accept_label")
             .and_then(|v| String::try_from(v.clone()).ok());
@@ -446,15 +540,14 @@ mod linux_impl {
             }
         }
 
-        let save_files = options
-            .get("files")
-            .and_then(|v| Vec::<Vec<u8>>::try_from(v.clone()).ok())
-            .map(|list| {
-                list.into_iter()
-                    .filter_map(|b| decode_dbus_name_bytes(&b))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let save_files = match options.get("files") {
+            Some(v) => {
+                let raw = Vec::<Vec<u8>>::try_from(v.clone())
+                    .map_err(|e| format!("invalid 'files' option in SaveFiles: {e}"))?;
+                parse_save_files_option(&raw)?
+            }
+            None => Vec::new(),
+        };
 
         let filters = options
             .get("filters")
@@ -484,7 +577,7 @@ mod linux_impl {
             })
             .unwrap_or_default();
 
-        FileChooserRequest {
+        Ok(FileChooserRequest {
             mode,
             title,
             accept_label,
@@ -497,7 +590,7 @@ mod linux_impl {
             choices,
             save_files,
             app_id,
-        }
+        })
     }
 
     fn parse_dbus_filter((label, raw_patterns): (String, Vec<(u32, String)>)) -> FileFilter {
@@ -680,5 +773,62 @@ mod tests {
             Some("report.pdf")
         );
         assert_eq!(decode_dbus_name_bytes(b"\0"), None);
+        assert_eq!(decode_dbus_name_bytes(b"a\0b\0"), None);
+    }
+
+    #[test]
+    fn save_files_option_rejects_traversal_and_invalid_entries() {
+        for bad in [
+            b"..\0".as_slice(),
+            b".\0",
+            b"/\0",
+            b"foo/..\0",
+            b"a/b\0",
+            b"a\\b\0",
+            b"\0",
+            b"",
+            b"a\0b\0",
+        ] {
+            let err = parse_save_files_option(&[b"good.png\0".to_vec(), bad.to_vec()]);
+            assert!(err.is_err(), "expected {bad:?} to be rejected");
+        }
+
+        let valid = parse_save_files_option(&[b"a.png\0".to_vec(), b"b.jpg\0".to_vec()]).unwrap();
+        assert_eq!(valid, vec!["a.png".to_string(), "b.jpg".to_string()]);
+    }
+
+    #[test]
+    fn private_ipc_dir_is_unique_0700_and_cleaned_up_on_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let d1 = PrivateIpcDir::create_in(root.path(), 1).unwrap();
+        let d2 = PrivateIpcDir::create_in(root.path(), 1).unwrap();
+        assert_ne!(d1.path(), d2.path());
+        assert!(d1.path().is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(d1.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        let req_file = d1.path().join("request.json");
+        crate::file_chooser::write_private_file(&req_file, b"{}").unwrap();
+        assert!(req_file.is_file());
+
+        let p1 = d1.path().to_path_buf();
+        drop(d1);
+        assert!(!p1.exists(), "private IPC dir should be removed on drop");
+
+        // Exercise default base resolution as well.
+        let d3 = PrivateIpcDir::create(2).unwrap();
+        let p3 = d3.path().to_path_buf();
+        assert!(p3.is_dir());
+        drop(d3);
+        assert!(!p3.exists());
     }
 }
