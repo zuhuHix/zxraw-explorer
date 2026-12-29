@@ -2326,6 +2326,78 @@ pub fn preview_panel(app: &mut ZxrawApp, ui: &mut Ui) {
             });
         return;
     }
+    if preview::is_visual_document(&e) {
+        let p = crate::theme::palette(ui.ctx());
+        let w = ui.available_width().min(512.0);
+        let max_h = (ui.available_height() * 0.34).clamp(160.0, 280.0);
+        let req_px = (w.max(384.0).round() as u32).min(512);
+        if let Some(tex) = app.ops.thumbs.thumb(ui, &e, req_px) {
+            let sz = tex.size_vec2();
+            let scale = (w / sz.x).min(max_h / sz.y).min(1.0);
+            let disp = sz * scale;
+            ui.vertical_centered(|ui| {
+                let (r, _) = ui.allocate_exact_size(disp, egui::Sense::hover());
+                ui.painter().add(
+                    egui::epaint::RectShape::filled(
+                        r,
+                        egui::CornerRadius::same(6),
+                        egui::Color32::WHITE,
+                    )
+                    .with_texture(
+                        tex.id(),
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    ),
+                );
+                ui.painter().rect_stroke(
+                    r,
+                    egui::CornerRadius::same(6),
+                    egui::Stroke::new(1.0, p.card_border),
+                    egui::StrokeKind::Inside,
+                );
+            });
+            ui.add_space(8.0);
+        } else if !app.ops.thumbs.failed_path(&e.path) {
+            ui.add_space(8.0);
+            ui.vertical_centered(|ui| ui.spinner());
+            ui.add_space(8.0);
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("preview-doc-meta")
+            .show(ui, |ui| {
+                preview::info_grid(ui, &e);
+                if TextPreview::is_text(&e) {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    egui::CollapsingHeader::new(
+                        RichText::new("Source").small().color(p.text_muted),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| match app.ops.text_preview.get(&e.path, ui.ctx()) {
+                        Some(Ok(t)) => {
+                            egui::ScrollArea::horizontal()
+                                .id_salt("preview-doc-source-h")
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(t).monospace().size(11.5),
+                                        )
+                                        .extend(),
+                                    );
+                                });
+                        }
+                        Some(Err(err)) => {
+                            ui.label(RichText::new(err).weak());
+                        }
+                        None => {
+                            ui.spinner();
+                        }
+                    });
+                }
+                ui.separator();
+                crate::tags_ui::panel(app, ui, &e);
+            });
+        return;
+    }
     preview::info_grid(ui, &e);
     if TextPreview::is_text(&e) {
         ui.separator();

@@ -14,12 +14,13 @@ parking_lot.workspace = true
 crossbeam-channel.workspace = true
 lru.workspace = true
 blake3.workspace = true
-image.workspace = true
+image = { workspace = true, features = ["ico"] }
 fast_image_resize.workspace = true
 zune-core.workspace = true
 zune-jpeg.workspace = true
 kamadak-exif.workspace = true
 quick-xml = "0.41"
+zip.workspace = true
 forge-core.workspace = true
 forge-jobs.workspace = true
 

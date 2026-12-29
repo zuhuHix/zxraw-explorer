@@ -3051,12 +3051,7 @@ fn draw_grid_tile(
     );
     let mut drew = false;
     let mut badge_rect = img_rect;
-    if entry.kind == EntryKind::File
-        && matches!(
-            entry.media_kind(),
-            MediaKind::Image | MediaKind::Raw | MediaKind::Video
-        )
-    {
+    if entry.has_thumbnail_preview() {
         if let Some(tex) = thumbs.thumb(ui, &entry, thumb_size.round() as u32) {
             let sz = tex.size_vec2();
             let scale = (thumb_size / sz.x).min(thumb_size / sz.y);

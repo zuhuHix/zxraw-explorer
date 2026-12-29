@@ -16,8 +16,8 @@ use crate::views;
 
 const TEXT_EXTS: &[&str] = &[
     "txt", "md", "log", "json", "xml", "csv", "ini", "cfg", "toml", "yaml", "yml", "rs", "py",
-    "js", "ts", "html", "css", "c", "h", "cpp", "cs", "java", "go", "ps1", "bat", "sh", "xmp",
-    "srt", "vtt", "edl", "fcpxml", "otio", "cube", "sql",
+    "js", "ts", "html", "htm", "css", "c", "h", "cpp", "cs", "java", "go", "ps1", "bat", "sh",
+    "xmp", "srt", "vtt", "edl", "fcpxml", "otio", "cube", "sql",
 ];
 
 /// Loads text previews off the UI thread; caches the last result.
@@ -162,6 +162,12 @@ pub fn is_media(e: &FileEntry) -> bool {
             e.media_kind(),
             MediaKind::Image | MediaKind::Raw | MediaKind::Video
         )
+}
+
+/// Visual documents and packaged files (PDF, HTML, SVG, Office, EPUB, APK) that render a
+/// visual preview thumbnail outside the standard camera/video `MediaKind` categories.
+pub fn is_visual_document(e: &FileEntry) -> bool {
+    e.is_visual_document()
 }
 
 #[cfg(test)]

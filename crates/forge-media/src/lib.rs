@@ -13,9 +13,12 @@
 
 pub mod analysis;
 mod bin_util;
+pub mod doc_preview;
 pub mod error;
+pub mod html_preview;
 pub mod image_meta;
 mod jpeg_dc;
+pub mod pdf_preview;
 pub mod raw_preview;
 pub mod thumbs;
 mod turbojpeg_dl;
