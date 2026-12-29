@@ -25,7 +25,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
-use forge_core::model::{MediaKind, ext_of, media_kind_for_ext};
+use forge_core::model::{MediaKind, ext_of, is_visual_preview_ext, media_kind_for_ext};
 use forge_core::netpath::is_network_path;
 use forge_core::netpolicy::NETWORK_THUMB_WORKERS;
 use forge_jobs::{CancelToken, Priority, WorkerPool};
@@ -34,9 +34,12 @@ use lru::LruCache;
 use parking_lot::Mutex;
 
 use crate::bin_util::{self, parse_jpeg_header};
+use crate::doc_preview;
 use crate::error::{MediaError, Result};
+use crate::html_preview;
 use crate::image_meta::{self, ImageFormat, detect_format};
 use crate::jpeg_dc;
+use crate::pdf_preview;
 use crate::raw_preview::{self, PreviewPick};
 use crate::turbojpeg_dl;
 use crate::video::FfTools;
@@ -293,17 +296,20 @@ impl Drop for InflightGuard {
 enum Pool {
     Image,
     Video,
+    Doc,
     Network,
 }
 
-/// Which pool a thumbnail job runs on. Every job for a file on a network location, image or
-/// video, shares the one network pool, so a mixed folder on a NAS never has more than
-/// `NETWORK_THUMB_WORKERS` reads in flight.
-fn pool_for(is_video: bool, network: bool) -> Pool {
-    match (network, is_video) {
-        (true, _) => Pool::Network,
-        (false, true) => Pool::Video,
-        (false, false) => Pool::Image,
+/// Which pool a thumbnail job runs on. Every job for a file on a network location shares
+/// the one network pool, so a mixed folder on a NAS never has more than
+/// `NETWORK_THUMB_WORKERS` reads in flight. Local visual documents (PDF, HTML, Office,
+/// SVG, EPUB, APK) run on a dedicated bounded pool so they never starve fast photo bursts.
+fn pool_for(is_video: bool, is_doc: bool, network: bool) -> Pool {
+    match (network, is_video, is_doc) {
+        (true, _, _) => Pool::Network,
+        (false, true, _) => Pool::Video,
+        (false, false, true) => Pool::Doc,
+        (false, false, false) => Pool::Image,
     }
 }
 
@@ -311,6 +317,9 @@ pub struct ThumbnailService {
     inner: Arc<Inner>,
     rx: Receiver<ThumbResult>,
     image_pool: WorkerPool,
+    /// Dedicated bounded pool for PDF/HTML/SVG/Office/EPUB/APK renders so heavy document
+    /// rendering does not starve photo/JPEG thumbnail bursts.
+    doc_pool: WorkerPool,
     /// Image and video thumbnails of files on network locations (see `forge_core::netpolicy`).
     network_pool: WorkerPool,
     video_pool: WorkerPool,
@@ -324,6 +333,11 @@ impl ThumbnailService {
             let _ = ff.set(tools);
         }
         let image_pool = WorkerPool::new("thumb-image", cfg.image_threads, cfg.queue_capacity);
+        let doc_pool = WorkerPool::new(
+            "thumb-doc",
+            (cfg.image_threads / 2).clamp(1, 4),
+            cfg.queue_capacity,
+        );
         let network_pool = WorkerPool::new(
             "thumb-network",
             NETWORK_THUMB_WORKERS.min(cfg.image_threads),
@@ -359,6 +373,7 @@ impl ThumbnailService {
             inner,
             rx,
             image_pool,
+            doc_pool,
             network_pool,
             video_pool,
         }
@@ -393,6 +408,7 @@ impl ThumbnailService {
             }
         }
         let n = self.image_pool.clear_queue()
+            + self.doc_pool.clear_queue()
             + self.network_pool.clear_queue()
             + self.video_pool.clear_queue();
         self.inner
@@ -442,10 +458,14 @@ impl ThumbnailService {
             key,
             generation: req.generation,
         };
-        let is_video = media_kind_for_ext(&ext_of(&req.path)) == MediaKind::Video;
-        let pool = match pool_for(is_video, is_network_path(&req.path)) {
+        let ext = ext_of(&req.path);
+        let is_video = media_kind_for_ext(&ext) == MediaKind::Video;
+        let is_doc = is_visual_preview_ext(&ext)
+            && !matches!(media_kind_for_ext(&ext), MediaKind::Image | MediaKind::Raw);
+        let pool = match pool_for(is_video, is_doc, is_network_path(&req.path)) {
             Pool::Network => &self.network_pool,
             Pool::Video => &self.video_pool,
+            Pool::Doc => &self.doc_pool,
             Pool::Image => &self.image_pool,
         };
         let inner = self.inner.clone();
@@ -477,7 +497,10 @@ impl ThumbnailService {
     }
 
     pub fn is_idle(&self) -> bool {
-        self.image_pool.is_idle() && self.network_pool.is_idle() && self.video_pool.is_idle()
+        self.image_pool.is_idle()
+            && self.doc_pool.is_idle()
+            && self.network_pool.is_idle()
+            && self.video_pool.is_idle()
     }
 
     pub fn clear_memory(&self) {
@@ -1103,6 +1126,9 @@ pub fn generate_thumbnail(
     cancel: Option<&CancelToken>,
 ) -> Result<ThumbImage> {
     let size = size.clamp(16, 4096);
+    if !forge_core::cloud::background_read_allowed(path) {
+        return Err(MediaError::OnlineOnly);
+    }
     let ext = ext_of(path);
     let check = || -> Result<()> {
         match cancel {
@@ -1110,6 +1136,25 @@ pub fn generate_thumbnail(
             None => Ok(()),
         }
     };
+
+    if is_visual_preview_ext(&ext) {
+        check()?;
+        let img = match ext.as_str() {
+            "pdf" => pdf_preview::render_pdf_thumbnail(path, size, limits, cancel)?,
+            "html" | "htm" => html_preview::render_html_thumbnail(path, size, limits, cancel)?,
+            "svg" => doc_preview::render_svg_thumbnail(path, size, limits)?,
+            "ico" => doc_preview::render_ico_thumbnail(path, size, limits)?,
+            "psd" => doc_preview::render_psd_thumbnail(path, size, limits)?,
+            "docx" | "pptx" | "xlsx" | "odt" | "ods" | "odp" => {
+                doc_preview::render_office_thumbnail(path, &ext, size, limits)?
+            }
+            "epub" => doc_preview::render_epub_thumbnail(path, size, limits)?,
+            "apk" => doc_preview::render_apk_thumbnail(path, size, limits)?,
+            _ => unreachable!("is_visual_preview_ext matched unhandled ext: {ext}"),
+        };
+        check()?;
+        return Ok(ThumbImage::from_rgba(img));
+    }
 
     if media_kind_for_ext(&ext) == MediaKind::Video {
         let ff = ff.ok_or(MediaError::ToolMissing("ffmpeg"))?;
@@ -1284,10 +1329,12 @@ mod tests {
 
     #[test]
     fn network_images_and_videos_share_the_network_pool() {
-        assert_eq!(pool_for(true, true), Pool::Network);
-        assert_eq!(pool_for(false, true), Pool::Network);
-        assert_eq!(pool_for(true, false), Pool::Video);
-        assert_eq!(pool_for(false, false), Pool::Image);
+        assert_eq!(pool_for(true, false, true), Pool::Network);
+        assert_eq!(pool_for(false, false, true), Pool::Network);
+        assert_eq!(pool_for(false, true, true), Pool::Network);
+        assert_eq!(pool_for(true, false, false), Pool::Video);
+        assert_eq!(pool_for(false, true, false), Pool::Doc);
+        assert_eq!(pool_for(false, false, false), Pool::Image);
     }
 
     #[test]

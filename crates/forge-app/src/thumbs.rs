@@ -241,6 +241,9 @@ impl ThumbProvider for ThumbManager {
             return Some(t.clone());
         }
         if self.failed.contains(&key) {
+            if entry.is_visual_document() {
+                return None;
+            }
             return Some(self.error_texture(ui.ctx()));
         }
         // Fall back to any other bucket already on the GPU while the right one loads.
@@ -407,6 +410,16 @@ mod tests {
         assert!(!wants_thumbnail(&entry));
         entry.online_only = false;
         assert!(wants_thumbnail(&entry));
+
+        for ext in ["pdf", "html", "svg", "xlsx", "docx", "apk", "epub"] {
+            entry.ext = ext.into();
+            entry.online_only = true;
+            assert!(!wants_thumbnail(&entry), "online-only {ext} must not fetch");
+            entry.online_only = false;
+            assert!(wants_thumbnail(&entry), "local {ext} should allow thumbnail");
+            assert!(entry.has_thumbnail_preview(), "{ext} should have thumbnail preview");
+            assert!(entry.is_visual_document(), "{ext} should be visual document");
+        }
     }
 
     #[test]

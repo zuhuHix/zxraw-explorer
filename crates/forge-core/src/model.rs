@@ -56,6 +56,21 @@ impl FileEntry {
             media_kind_for_ext(&self.ext)
         }
     }
+    /// True when the thumbnail pipeline can generate a visual preview for this entry
+    /// (still images, RAWs, videos, PDFs, HTML, SVG, Office documents, EPUB, APK, ICO, PSD).
+    pub fn has_thumbnail_preview(&self) -> bool {
+        self.kind == EntryKind::File && has_thumbnail_preview_ext(&self.ext)
+    }
+    /// True for visual documents/packages that get rendered thumbnails outside the standard
+    /// camera/video `MediaKind` categories (PDF, HTML, SVG, Office, EPUB, APK).
+    pub fn is_visual_document(&self) -> bool {
+        self.kind == EntryKind::File
+            && is_visual_preview_ext(&self.ext)
+            && !matches!(
+                self.media_kind(),
+                MediaKind::Image | MediaKind::Raw | MediaKind::Video
+            )
+    }
 }
 
 pub const RAW_EXTS: &[&str] = &[
@@ -98,6 +113,43 @@ pub const PROJECT_EXTS: &[&str] = &[
 pub const DOCUMENT_EXTS: &[&str] = &[
     "pdf", "txt", "md", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "rtf", "odt", "json",
 ];
+/// Non-photo visual files that have dedicated thumbnail renderers (documents, web pages,
+/// vector graphics, icon/PSD containers, e-books, and Android packages).
+pub const VISUAL_PREVIEW_EXTS: &[&str] = &[
+    "pdf", "html", "htm", "svg", "ico", "docx", "xlsx", "pptx", "odt", "ods", "odp", "epub",
+    "apk", "psd",
+];
+
+/// True when `ext` (lowercased, without leading dot) is handled by the dedicated visual
+/// document/vector/package thumbnail renderers in `forge-media`.
+pub fn is_visual_preview_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "pdf"
+            | "html"
+            | "htm"
+            | "svg"
+            | "ico"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "epub"
+            | "apk"
+            | "psd"
+    )
+}
+
+/// True when the thumbnail pipeline can produce a visual preview for `ext` (lowercased,
+/// without leading dot).
+pub fn has_thumbnail_preview_ext(ext: &str) -> bool {
+    matches!(
+        media_kind_for_ext(ext),
+        MediaKind::Image | MediaKind::Raw | MediaKind::Video
+    ) || is_visual_preview_ext(ext)
+}
 
 pub fn media_kind_for_ext(ext: &str) -> MediaKind {
     match ext {
@@ -212,6 +264,16 @@ mod tests {
         for &e in DOCUMENT_EXTS {
             assert_eq!(media_kind_for_ext(e), MediaKind::Document, "{e}");
         }
+        for &e in VISUAL_PREVIEW_EXTS {
+            assert!(is_visual_preview_ext(e), "{e}");
+            assert!(has_thumbnail_preview_ext(e), "{e}");
+        }
+        assert!(has_thumbnail_preview_ext("jpg"));
+        assert!(has_thumbnail_preview_ext("cr3"));
+        assert!(has_thumbnail_preview_ext("mp4"));
+        assert!(!has_thumbnail_preview_ext("txt"));
+        assert!(!has_thumbnail_preview_ext("zip"));
+        assert!(!has_thumbnail_preview_ext("rs"));
     }
 
     #[test]
