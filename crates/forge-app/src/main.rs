@@ -26,6 +26,7 @@ mod dragout;
 mod export_assoc;
 mod extra_tools_ui;
 mod ffmpeg_setup;
+mod file_chooser;
 mod folder_sizes;
 mod fonts;
 mod git_status;
@@ -47,6 +48,7 @@ mod path_probe;
 mod palette;
 mod paste_key;
 mod platform;
+mod portal_daemon;
 mod preview;
 mod quicklook;
 mod replace_ui;
@@ -165,17 +167,41 @@ fn read_launch() -> Option<instance::Launch> {
 
 fn main() -> eframe::Result {
     startup::init_timing();
-    if let Some(argument) = std::env::args_os().nth(1)
-        && let Some(result) = run_switch(&argument)
-    {
-        match result {
-            Ok(message) => {
-                println!("{message}");
-                return Ok(());
-            }
-            Err(error) => {
-                eprintln!("{}: {error}", argument.to_string_lossy());
+    let cli_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if let Some(first) = cli_args.first() {
+        if first == "--file-chooser" {
+            if let Err(error) = file_chooser::run_cli(&cli_args[1..]) {
+                eprintln!("--file-chooser: {error}");
                 std::process::exit(1);
+            }
+            return Ok(());
+        }
+        if first == "--portal" {
+            let paths = settings::Paths::resolve();
+            let file = tracing_appender::rolling::daily(&paths.logs, "zxraw-portal.log");
+            let (writer, _log_guard) = tracing_appender::non_blocking(file);
+            tracing_subscriber::registry()
+                .with(EnvFilter::try_from_env("ZXRAW_LOG").unwrap_or_else(|_| EnvFilter::new("info")))
+                .with(fmt::layer().with_writer(writer).with_ansi(false))
+                .with(fmt::layer().with_writer(std::io::stderr))
+                .init();
+            if let Err(error) = portal_daemon::run_daemon(&cli_args[1..]) {
+                tracing::error!("portal daemon exited with error: {error}");
+                eprintln!("--portal: {error}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        if let Some(result) = run_switch(first) {
+            match result {
+                Ok(message) => {
+                    println!("{message}");
+                    return Ok(());
+                }
+                Err(error) => {
+                    eprintln!("{}: {error}", first.to_string_lossy());
+                    std::process::exit(1);
+                }
             }
         }
     }

@@ -183,7 +183,7 @@ fn desktops_from(value: &str) -> Vec<String> {
 }
 
 /// Non-empty, only `[a-z0-9_.-]`, not `.` or `..`.
-fn is_safe_desktop(desktop: &str) -> bool {
+pub(crate) fn is_safe_desktop(desktop: &str) -> bool {
     !desktop.is_empty()
         && desktop != "."
         && desktop != ".."
@@ -1254,7 +1254,7 @@ fn unescape(raw: &str) -> String {
 
 /// A key file as lines, so a rewrite keeps comments, order and unknown keys as they were.
 #[derive(Debug, Default, Clone)]
-struct KeyFile {
+pub(crate) struct KeyFile {
     lines: Vec<Line>,
 }
 
@@ -1266,7 +1266,7 @@ enum Line {
 }
 
 impl KeyFile {
-    fn parse(text: &str) -> Self {
+    pub(crate) fn parse(text: &str) -> Self {
         let lines = text
             .lines()
             .map(|line| {
@@ -1290,7 +1290,7 @@ impl KeyFile {
 
     /// The first value of `key` in the first `[group]` that has it (a duplicate group's keys
     /// count as part of the group, as GLib reads them).
-    fn get(&self, group: &str, key: &str) -> Option<String> {
+    pub(crate) fn get(&self, group: &str, key: &str) -> Option<String> {
         let mut inside = false;
         for line in &self.lines {
             match line {
@@ -1305,7 +1305,7 @@ impl KeyFile {
     /// Sets (or with `None` removes) `key` in `group`, adding the group at the end when it is
     /// missing. Every other copy of the key in that group is removed, so the file is not
     /// left with two values for one type.
-    fn set(&mut self, group: &str, key: &str, value: Option<&str>) {
+    pub(crate) fn set(&mut self, group: &str, key: &str, value: Option<&str>) {
         let mut inside = false;
         let mut first_group_end = None;
         let mut placed = false;
@@ -1361,7 +1361,7 @@ impl KeyFile {
         }
     }
 
-    fn render(&self) -> String {
+    pub(crate) fn render(&self) -> String {
         let mut text = String::new();
         for line in &self.lines {
             match line {
@@ -1629,7 +1629,7 @@ thread_local! {
 
 /// Replaces `path` with `bytes` through a temp file in the same folder and a rename, so a
 /// reader never sees half a file. Follows a symlinked `mimeapps.list` to its target.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     write_atomic_checked(path, bytes, None).map(|_| ())
 }
 

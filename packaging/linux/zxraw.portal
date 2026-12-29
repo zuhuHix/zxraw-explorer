@@ -1,0 +1,4 @@
+[portal]
+DBusName=org.freedesktop.impl.portal.desktop.zxraw
+Interfaces=org.freedesktop.impl.portal.FileChooser;
+UseIn=*

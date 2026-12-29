@@ -1735,6 +1735,7 @@ dependencies = [
  "forge-jobs",
  "forge-media",
  "forge-win",
+ "futures-lite",
  "gix",
  "image",
  "kamadak-exif",
@@ -1753,6 +1754,7 @@ dependencies = [
  "tracing-subscriber",
  "windows",
  "winit",
+ "zbus",
  "zip",
 ]
 
