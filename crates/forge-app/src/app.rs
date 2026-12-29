@@ -140,6 +140,11 @@ pub struct ZxrawApp {
     pub active: usize,
     pub show_sidebar: bool,
     pub show_preview: bool,
+    /// When the window is too narrow for both sidebar and preview alongside the file pane,
+    /// this panel gets priority while the other temporarily defers without mutating saved state.
+    pub(crate) narrow_panel_priority: NarrowPanelPriority,
+    /// Tracks whether the compact search button expanded the inline filter on a narrow window.
+    filter_expanded_narrow: bool,
     pub toasts: Vec<Toast>,
     pub palette: Option<crate::palette::Palette>,
     pub sidebar: crate::sidebar::SidebarState,
@@ -303,6 +308,8 @@ impl ZxrawApp {
             active: 0,
             show_sidebar: true,
             show_preview: false,
+            narrow_panel_priority: NarrowPanelPriority::Sidebar,
+            filter_expanded_narrow: false,
             toasts: Vec::new(),
             palette: None,
             sidebar: crate::sidebar::SidebarState::new(cc.egui_ctx.clone()),
@@ -633,7 +640,24 @@ impl ZxrawApp {
                     }
                 }
             }
-            TogglePreview => self.show_preview = !self.show_preview,
+            TogglePreview => {
+                let viewport_w = ctx.content_rect().width();
+                let budget = compute_panel_budget(
+                    viewport_w,
+                    self.show_sidebar,
+                    self.show_preview,
+                    self.tab().right.is_some(),
+                    self.narrow_panel_priority,
+                );
+                if self.show_preview && budget.preview_deferred {
+                    self.narrow_panel_priority = NarrowPanelPriority::Preview;
+                } else {
+                    self.show_preview = !self.show_preview;
+                    if self.show_preview {
+                        self.narrow_panel_priority = NarrowPanelPriority::Preview;
+                    }
+                }
+            }
             QuickLook => {
                 if self.viewer.is_some()
                     || self.palette.is_some()
@@ -645,7 +669,24 @@ impl ZxrawApp {
                 ql.toggle(self.pane_mut());
                 self.quicklook = ql;
             }
-            ToggleSidebar => self.show_sidebar = !self.show_sidebar,
+            ToggleSidebar => {
+                let viewport_w = ctx.content_rect().width();
+                let budget = compute_panel_budget(
+                    viewport_w,
+                    self.show_sidebar,
+                    self.show_preview,
+                    self.tab().right.is_some(),
+                    self.narrow_panel_priority,
+                );
+                if self.show_sidebar && budget.sidebar_deferred {
+                    self.narrow_panel_priority = NarrowPanelPriority::Sidebar;
+                } else {
+                    self.show_sidebar = !self.show_sidebar;
+                    if self.show_sidebar {
+                        self.narrow_panel_priority = NarrowPanelPriority::Sidebar;
+                    }
+                }
+            }
             ViewDetails => self.pane_mut().view = ViewMode::Details,
             ViewGrid => self.pane_mut().view = ViewMode::Grid,
             ViewColumns => {
@@ -1152,11 +1193,19 @@ impl ZxrawApp {
                 {
                     self.run(Cmd::ToggleDualPane, &ctx);
                 }
+                let viewport_w = ctx.content_rect().width();
+                let budget = compute_panel_budget(
+                    viewport_w,
+                    self.show_sidebar,
+                    self.show_preview,
+                    dual,
+                    self.narrow_panel_priority,
+                );
                 if icons::toggle_button(
                     ui,
                     Icon::PreviewPanel,
                     "Preview panel",
-                    self.show_preview,
+                    budget.show_preview,
                     true,
                 )
                     .on_hover_text(crate::commands::tooltip(
@@ -1186,92 +1235,129 @@ impl ZxrawApp {
                 }
                 ui.add_space(4.0);
 
-                // With the preview open, the filter starts where the preview card does (last
-                // frame's panel edge), so the address bar ends in line with the listing.
-                let preview_left = self
+                // With the preview open on desktop widths, the filter starts where the preview
+                // card does (last frame's panel edge), so the address bar ends in line with the
+                // listing. On narrow windows, keep the address bar readable and collapse an
+                // idle filter into a compact search button.
+                let preview_left = budget
                     .show_preview
                     .then(|| egui::PanelState::load(&ctx, egui::Id::new("preview")))
                     .flatten()
                     .map(|s| s.outer_rect.left());
-                let (filter_width, gap) = match preview_left {
-                    Some(left) => ((ui.available_rect_before_wrap().right() - left).max(120.0), 8.0),
-                    None => (208.0, 8.0),
-                };
-                // Filter field with vector search icon and optional clear button.
                 let mut filter = self.pane().filter_text.clone();
                 let err = self.pane().filter_error.clone();
-                let mut clear_filter = false;
-                let fr = egui::Frame::new()
-                    .fill(palette.field)
-                    .stroke(egui::Stroke::new(1.0, palette.card_border))
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(8, 2))
-                    .show(ui, |ui| {
-                        ui.set_width(filter_width - 16.0);
-                        ui.set_height(24.0);
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let (ir, _) =
-                                ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                            icons::paint(
-                                ui.painter(),
-                                ir.center(),
-                                13.0,
-                                Icon::Search,
-                                palette.text_muted,
-                            );
-                            let clear_w = if filter.is_empty() { 0.0 } else { 18.0 };
-                            let text_w = (ui.available_width() - clear_w).max(40.0);
-                            let r = ui.add(
-                                egui::TextEdit::singleline(&mut filter)
-                                    .frame(egui::Frame::NONE)
-                                    .hint_text("Filter")
-                                    .desired_width(text_w),
-                            );
-                            if !filter.is_empty() {
-                                let (cr, cresp) = ui.allocate_exact_size(
-                                    egui::vec2(16.0, 16.0),
-                                    egui::Sense::click(),
-                                );
-                                icons::paint(
-                                    ui.painter(),
-                                    cr.center(),
-                                    10.0,
-                                    Icon::Close,
-                                    if cresp.hovered() {
-                                        palette.text
-                                    } else {
-                                        palette.text_muted
-                                    },
-                                );
-                                if cresp.on_hover_text("Clear filter (Esc)").clicked() {
-                                    clear_filter = true;
-                                }
-                            }
-                            r
-                        })
-                        .inner
-                    })
-                    .inner;
-                ui.add_space(gap);
-                let fr = match &err {
-                    Some(e) => fr.on_hover_text(format!(
-                        "Query error (using plain text match):\n{e}"
-                    )),
-                    None => fr.on_hover_text("Filter folder (e.g. ext:cr3 size:>20mb)"),
-                };
-                if self.focus_filter {
-                    fr.request_focus();
-                    self.focus_filter = false;
-                }
-                if clear_filter {
-                    self.pane_mut().set_filter(String::new());
-                } else if fr.changed() {
-                    self.pane_mut().set_filter(filter);
-                }
-                if fr.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
-                    self.pane_mut().escape();
-                    fr.surrender_focus();
+                let filter_active =
+                    !filter.is_empty() || self.focus_filter || self.filter_expanded_narrow;
+                let avail_w = ui.available_width();
+                let filter_layout = toolbar_filter_layout(
+                    viewport_w,
+                    preview_left,
+                    ui.available_rect_before_wrap().right(),
+                    avail_w,
+                    filter_active,
+                );
+                match filter_layout {
+                    ToolbarFilterLayout::CollapsedButton => {
+                        if icons::button(ui, Icon::Search, "Filter folder", false, true)
+                            .on_hover_text(crate::commands::tooltip(
+                                "Filter folder",
+                                Cmd::FocusFilter,
+                                &self.settings.keybindings,
+                            ))
+                            .clicked()
+                        {
+                            self.filter_expanded_narrow = true;
+                            self.focus_filter = true;
+                        }
+                        ui.add_space(4.0);
+                    }
+                    ToolbarFilterLayout::Inline {
+                        width: filter_width,
+                        gap,
+                    } => {
+                        let mut clear_filter = false;
+                        let fr = egui::Frame::new()
+                            .fill(palette.field)
+                            .stroke(egui::Stroke::new(1.0, palette.card_border))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.set_width((filter_width - 16.0).max(48.0));
+                                ui.set_height(24.0);
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let (ir, _) = ui.allocate_exact_size(
+                                        egui::vec2(14.0, 14.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    icons::paint(
+                                        ui.painter(),
+                                        ir.center(),
+                                        13.0,
+                                        Icon::Search,
+                                        palette.text_muted,
+                                    );
+                                    let clear_w = if filter.is_empty() { 0.0 } else { 18.0 };
+                                    let text_w = (ui.available_width() - clear_w).max(28.0);
+                                    let r = ui.add(
+                                        egui::TextEdit::singleline(&mut filter)
+                                            .frame(egui::Frame::NONE)
+                                            .hint_text("Filter")
+                                            .desired_width(text_w),
+                                    );
+                                    if !filter.is_empty() {
+                                        let (cr, cresp) = ui.allocate_exact_size(
+                                            egui::vec2(16.0, 16.0),
+                                            egui::Sense::click(),
+                                        );
+                                        icons::paint(
+                                            ui.painter(),
+                                            cr.center(),
+                                            10.0,
+                                            Icon::Close,
+                                            if cresp.hovered() {
+                                                palette.text
+                                            } else {
+                                                palette.text_muted
+                                            },
+                                        );
+                                        if cresp.on_hover_text("Clear filter (Esc)").clicked() {
+                                            clear_filter = true;
+                                        }
+                                    }
+                                    r
+                                })
+                                .inner
+                            })
+                            .inner;
+                        ui.add_space(gap);
+                        let fr = match &err {
+                            Some(e) => fr.on_hover_text(format!(
+                                "Query error (using plain text match):\n{e}"
+                            )),
+                            None => fr.on_hover_text("Filter folder (e.g. ext:cr3 size:>20mb)"),
+                        };
+                        if self.focus_filter {
+                            fr.request_focus();
+                            self.focus_filter = false;
+                        }
+                        if clear_filter {
+                            self.pane_mut().set_filter(String::new());
+                            self.filter_expanded_narrow = false;
+                        } else if fr.changed() {
+                            self.pane_mut().set_filter(filter);
+                        }
+                        if fr.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                            self.pane_mut().escape();
+                            fr.surrender_focus();
+                            self.filter_expanded_narrow = false;
+                        } else if !fr.has_focus()
+                            && self.pane().filter_text.is_empty()
+                            && !self.focus_filter
+                        {
+                            self.filter_expanded_narrow = false;
+                        }
+                    }
                 }
                 // Address / breadcrumb takes the rest.
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -1286,130 +1372,144 @@ impl ZxrawApp {
     fn status_bar(&mut self, ui: &mut Ui) {
         let mut summary = std::mem::take(&mut self.selection_summary);
         let palette = theme::palette(ui.ctx());
-        ui.horizontal(|ui| {
+        let viewport_w = ui.ctx().content_rect().width();
+        let mut end_sticky = false;
+        // Allocate right-side Operations widgets first so left-side summary clips cleanly
+        // into the remaining width instead of colliding on narrow windows.
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let p = self.pane();
-            let n = p.visible.len();
-            let total = p.entries.len();
-            let prop = egui::text::TextFormat::simple(
-                egui::FontId::proportional(11.5),
-                palette.text_muted,
-            );
-            let mono = egui::text::TextFormat::simple(
-                egui::FontId::monospace(11.5),
-                palette.text_muted,
-            );
-            let mut job = egui::text::LayoutJob::default();
-            job.append(&n.to_string(), 0.0, mono.clone());
-            if n == total {
-                job.append(" items", 0.0, prop.clone());
-            } else {
-                job.append(" of ", 0.0, prop.clone());
-                job.append(&total.to_string(), 0.0, mono.clone());
-                job.append(" items", 0.0, prop.clone());
-            }
-            // Count only selected entries that are still listed: a move or an outside
-            // change can leave names in the selection set that are no longer there.
-            if !p.selected.is_empty() {
-                let (sel, size) = summary.get(p);
-                if sel > 0 {
-                    let measuring = summary.measuring(&self.ops.folder_sizes);
-                    job.append("  ·  ", 0.0, prop.clone());
-                    job.append(&sel.to_string(), 0.0, mono.clone());
-                    job.append(" selected (", 0.0, prop.clone());
-                    job.append(&selection_size_text(size, measuring), 0.0, mono.clone());
-                    job.append(")", 0.0, prop.clone());
-                    if !summary.media.is_empty() {
-                        let total = summary.durations.total(
-                            &summary.media,
-                            self.settings.ffmpeg_dir.as_deref(),
-                            ui.ctx(),
-                        );
-                        job.append(&crate::media_durations::status_text(&total), 0.0, mono);
+            crate::actions::status_widgets(self, ui);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.shrink_clip_rect(ui.max_rect());
+                let p = self.pane();
+                let n = p.visible.len();
+                let total = p.entries.len();
+                let prop = egui::text::TextFormat::simple(
+                    egui::FontId::proportional(11.5),
+                    palette.text_muted,
+                );
+                let mono = egui::text::TextFormat::simple(
+                    egui::FontId::monospace(11.5),
+                    palette.text_muted,
+                );
+                let mut job = egui::text::LayoutJob::default();
+                job.append(&n.to_string(), 0.0, mono.clone());
+                if n == total {
+                    job.append(" items", 0.0, prop.clone());
+                } else {
+                    job.append(" of ", 0.0, prop.clone());
+                    job.append(&total.to_string(), 0.0, mono.clone());
+                    job.append(" items", 0.0, prop.clone());
+                }
+                // Count only selected entries that are still listed: a move or an outside
+                // change can leave names in the selection set that are no longer there.
+                if !p.selected.is_empty() {
+                    let (sel, size) = summary.get(p);
+                    if sel > 0 {
+                        let measuring = summary.measuring(&self.ops.folder_sizes);
+                        job.append("  ·  ", 0.0, prop.clone());
+                        job.append(&sel.to_string(), 0.0, mono.clone());
+                        job.append(" selected (", 0.0, prop.clone());
+                        job.append(&selection_size_text(size, measuring), 0.0, mono.clone());
+                        job.append(")", 0.0, prop.clone());
+                        if !summary.media.is_empty() {
+                            let total = summary.durations.total(
+                                &summary.media,
+                                self.settings.ffmpeg_dir.as_deref(),
+                                ui.ctx(),
+                            );
+                            job.append(&crate::media_durations::status_text(&total), 0.0, mono);
+                        }
                     }
                 }
-            }
-            ui.label(job);
-            let mut end_sticky = false;
-            if !p.filter_text.is_empty() {
-                let (ir, _) = ui.allocate_exact_size(egui::vec2(12.0, 14.0), egui::Sense::hover());
-                icons::paint(ui.painter(), ir.center(), 11.0, Icon::Search, palette.accent);
-                let text = RichText::new(format!("Filtered: \"{}\"", p.filter_text.trim()))
-                    .small()
-                    .color(palette.accent);
-                ui.label(text)
-                    .on_hover_text("Only names matching the filter are listed. Esc clears it.");
-            }
-            if p.sticky {
-                let text = RichText::new("Sticky selection").small().color(palette.accent);
-                end_sticky = ui
-                    .selectable_label(true, text)
-                    .on_hover_text(crate::commands::tooltip(
-                        "A click adds or removes an item. Esc or this button turns it off",
-                        Cmd::ToggleStickySelection,
-                        &self.settings.keybindings,
-                    ))
-                    .clicked();
-            }
-            match &p.load {
-                LoadState::Loading { since } if since.elapsed() > Duration::from_millis(200) => {
-                    ui.spinner();
-                    let text = match crate::archive_ui::listing_progress(&p.path) {
-                        Some(done) => format!("Reading archive… {:.0}%", done * 100.0),
-                        None => "Loading…".to_owned(),
-                    };
-                    ui.label(RichText::new(text).small().color(palette.text_muted));
-                    ui.ctx().request_repaint_after(Duration::from_millis(250));
-                }
-                LoadState::Ready { errors } if *errors > 0 => {
+                ui.label(job);
+                if !p.filter_text.is_empty() {
                     let (ir, _) =
-                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                    icons::paint(
-                        ui.painter(),
-                        ir.center(),
-                        12.0,
-                        Icon::Warning,
-                        ui.visuals().warn_fg_color,
-                    );
-                    ui.label(
-                        RichText::new(format!("{errors} entries could not be read"))
-                            .small()
-                            .color(ui.visuals().warn_fg_color),
-                    );
-                }
-                LoadState::Failed(e) => {
-                    let (ir, _) =
-                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                    icons::paint(
-                        ui.painter(),
-                        ir.center(),
-                        12.0,
-                        Icon::Warning,
-                        ui.visuals().error_fg_color,
-                    );
-                    ui.label(
-                        RichText::new(e.as_str())
-                            .small()
-                            .color(ui.visuals().error_fg_color),
-                    );
-                }
-                _ => {}
-            }
-            if let Some(branch) = self.ops.git.repo_for(&p.path).and_then(|r| r.branch.as_deref()) {
-                ui.label(
-                    RichText::new(format!("·  Git: {branch}"))
+                        ui.allocate_exact_size(egui::vec2(12.0, 14.0), egui::Sense::hover());
+                    icons::paint(ui.painter(), ir.center(), 11.0, Icon::Search, palette.accent);
+                    let text = RichText::new(format!("Filtered: \"{}\"", p.filter_text.trim()))
                         .small()
-                        .monospace()
-                        .color(palette.text_muted),
-                );
-            }
-            if end_sticky {
-                self.pane_mut().sticky = false;
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                crate::actions::status_widgets(self, ui);
+                        .color(palette.accent);
+                    ui.label(text)
+                        .on_hover_text("Only names matching the filter are listed. Esc clears it.");
+                }
+                if p.sticky {
+                    let text = RichText::new("Sticky selection").small().color(palette.accent);
+                    end_sticky = ui
+                        .selectable_label(true, text)
+                        .on_hover_text(crate::commands::tooltip(
+                            "A click adds or removes an item. Esc or this button turns it off",
+                            Cmd::ToggleStickySelection,
+                            &self.settings.keybindings,
+                        ))
+                        .clicked();
+                }
+                match &p.load {
+                    LoadState::Loading { since }
+                        if since.elapsed() > Duration::from_millis(200) =>
+                    {
+                        ui.spinner();
+                        let text = match crate::archive_ui::listing_progress(&p.path) {
+                            Some(done) => format!("Reading archive… {:.0}%", done * 100.0),
+                            None => "Loading…".to_owned(),
+                        };
+                        ui.label(RichText::new(text).small().color(palette.text_muted));
+                        ui.ctx().request_repaint_after(Duration::from_millis(250));
+                    }
+                    LoadState::Ready { errors } if *errors > 0 => {
+                        let (ir, _) =
+                            ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                        icons::paint(
+                            ui.painter(),
+                            ir.center(),
+                            12.0,
+                            Icon::Warning,
+                            ui.visuals().warn_fg_color,
+                        );
+                        ui.label(
+                            RichText::new(format!("{errors} entries could not be read"))
+                                .small()
+                                .color(ui.visuals().warn_fg_color),
+                        );
+                    }
+                    LoadState::Failed(e) => {
+                        let (ir, _) =
+                            ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                        icons::paint(
+                            ui.painter(),
+                            ir.center(),
+                            12.0,
+                            Icon::Warning,
+                            ui.visuals().error_fg_color,
+                        );
+                        ui.label(
+                            RichText::new(e.as_str())
+                                .small()
+                                .color(ui.visuals().error_fg_color),
+                        );
+                    }
+                    _ => {}
+                }
+                if viewport_w >= 760.0
+                    && let Some(branch) = self
+                        .ops
+                        .git
+                        .repo_for(&p.path)
+                        .and_then(|r| r.branch.as_deref())
+                {
+                    ui.label(
+                        RichText::new(format!("·  Git: {branch}"))
+                            .small()
+                            .monospace()
+                            .color(palette.text_muted),
+                    );
+                }
             });
         });
+        if end_sticky {
+            self.pane_mut().sticky = false;
+        }
         self.selection_summary = summary;
     }
 
@@ -1720,24 +1820,37 @@ impl eframe::App for ZxrawApp {
             .frame(theme::chrome_frame(&ctx, egui::Margin { left: 12, right: 12, top: 0, bottom: 4 }))
             .show_separator_line(false)
             .show(ui, |ui| self.status_bar(ui));
-        if self.show_sidebar {
-            egui::Panel::left("sidebar")
+        let viewport_w = ctx.content_rect().width();
+        let dual_pane = self.tab().right.is_some();
+        let budget = compute_panel_budget(
+            viewport_w,
+            self.show_sidebar,
+            self.show_preview,
+            dual_pane,
+            self.narrow_panel_priority,
+        );
+        let mut actual_sidebar_w = 0.0_f32;
+        if budget.show_sidebar {
+            let panel = egui::Panel::left("sidebar")
                 .frame(theme::sidebar_frame(&ctx))
                 .show_separator_line(false)
                 .resizable(true)
-                .default_size(210.0)
-                .size_range(140.0..=420.0)
+                .default_size(budget.sidebar_default)
+                .size_range(budget.sidebar_min..=budget.sidebar_max)
                 .show(ui, |ui| {
                     theme::clip_to_width(ui, |ui| crate::sidebar::show(self, ui))
                 });
+            actual_sidebar_w = panel.response.rect.width();
         }
-        if self.show_preview {
+        if budget.show_preview {
+            let preview_max = preview_max_with_sidebar(viewport_w, dual_pane, &budget, actual_sidebar_w);
+            let preview_default = budget.preview_default.min(preview_max);
             egui::Panel::right("preview")
                 .frame(theme::content_side_frame(&ctx))
                 .show_separator_line(false)
                 .resizable(true)
-                .default_size(340.0)
-                .size_range(220.0..=900.0)
+                .default_size(preview_default)
+                .size_range(budget.preview_min..=preview_max)
                 .show(ui, |ui| {
                     theme::card(ui, false, |ui| {
                         theme::clip_to_width(ui, |ui| crate::actions::preview_panel(self, ui))
@@ -1749,19 +1862,27 @@ impl eframe::App for ZxrawApp {
                 let gap = 8.0;
                 let w = ui.available_width();
                 let h = ui.available_height();
+                let half_w = ((w - gap) * 0.5).max(1.0);
                 let focus = self.tab().focus;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
-                    ui.allocate_ui_with_layout(egui::vec2((w - gap) / 2.0, h), Layout::top_down(Align::Min), |ui| {
-                        ui.set_min_size(egui::vec2((w - gap) / 2.0, h));
-                        theme::card(ui, focus == Side::Left, |ui| self.pane_ui(ui, Side::Left));
+                    ui.allocate_ui_with_layout(egui::vec2(half_w, h), Layout::top_down(Align::Min), |ui| {
+                        ui.set_min_size(egui::vec2(half_w, h));
+                        theme::card(ui, focus == Side::Left, |ui| {
+                            theme::clip_to_width(ui, |ui| self.pane_ui(ui, Side::Left))
+                        });
                     });
-                    ui.allocate_ui_with_layout(ui.available_size(), Layout::top_down(Align::Min), |ui| {
-                        theme::card(ui, focus == Side::Right, |ui| self.pane_ui(ui, Side::Right));
+                    ui.allocate_ui_with_layout(egui::vec2(half_w, h), Layout::top_down(Align::Min), |ui| {
+                        ui.set_min_size(egui::vec2(half_w, h));
+                        theme::card(ui, focus == Side::Right, |ui| {
+                            theme::clip_to_width(ui, |ui| self.pane_ui(ui, Side::Right))
+                        });
                     });
                 });
             } else {
-                theme::card(ui, false, |ui| self.pane_ui(ui, Side::Left));
+                theme::card(ui, false, |ui| {
+                    theme::clip_to_width(ui, |ui| self.pane_ui(ui, Side::Left))
+                });
             }
         });
 
@@ -1895,6 +2016,183 @@ impl ZxrawApp {
             });
         ctx.request_repaint_after(Duration::from_millis(250));
     }
+}
+
+/// Which side panel keeps priority when the window is too narrow for both alongside the
+/// central file listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NarrowPanelPriority {
+    Sidebar,
+    Preview,
+}
+
+/// Responsive panel visibility and width caps derived from the current viewport width.
+/// Never mutates the user's saved `show_sidebar` / `show_preview` preferences.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PanelBudget {
+    pub show_sidebar: bool,
+    pub sidebar_default: f32,
+    pub sidebar_min: f32,
+    pub sidebar_max: f32,
+    pub show_preview: bool,
+    pub preview_default: f32,
+    pub preview_min: f32,
+    pub preview_max: f32,
+    pub sidebar_deferred: bool,
+    pub preview_deferred: bool,
+}
+
+const SIDEBAR_MIN_WIDTH: f32 = 140.0;
+const SIDEBAR_DEFAULT_WIDTH: f32 = 210.0;
+const SIDEBAR_MAX_WIDTH: f32 = 420.0;
+const PREVIEW_MIN_DESKTOP: f32 = 220.0;
+const PREVIEW_MIN_NARROW: f32 = 200.0;
+const PREVIEW_DEFAULT_WIDTH: f32 = 340.0;
+const PREVIEW_MAX_WIDTH: f32 = 900.0;
+const MIN_CENTER_SINGLE: f32 = 300.0;
+const MIN_CENTER_DUAL: f32 = 420.0;
+
+fn floor_grid_4(v: f32) -> f32 {
+    (v / 4.0).floor() * 4.0
+}
+
+pub(crate) fn compute_panel_budget(
+    viewport_w: f32,
+    want_sidebar: bool,
+    want_preview: bool,
+    dual_pane: bool,
+    priority: NarrowPanelPriority,
+) -> PanelBudget {
+    let min_center = if dual_pane {
+        MIN_CENTER_DUAL
+    } else {
+        MIN_CENTER_SINGLE
+    };
+    let sidebar_min = SIDEBAR_MIN_WIDTH;
+    let preview_min = if viewport_w < 960.0 {
+        PREVIEW_MIN_NARROW
+    } else {
+        PREVIEW_MIN_DESKTOP
+    };
+
+    // Threshold where both sidebar + central listing + preview fit cleanly without overlap.
+    let both_min_w = if dual_pane { 820.0 } else { 720.0 };
+    let mut show_sidebar = want_sidebar;
+    let mut show_preview = want_preview;
+    let mut sidebar_deferred = false;
+    let mut preview_deferred = false;
+
+    if show_sidebar && show_preview && viewport_w < both_min_w {
+        match priority {
+            NarrowPanelPriority::Sidebar => {
+                show_preview = false;
+                preview_deferred = true;
+            }
+            NarrowPanelPriority::Preview => {
+                show_sidebar = false;
+                sidebar_deferred = true;
+            }
+        }
+    }
+    if show_sidebar && viewport_w < min_center + sidebar_min {
+        show_sidebar = false;
+        sidebar_deferred = true;
+    }
+    if show_preview && viewport_w < min_center + preview_min {
+        show_preview = false;
+        preview_deferred = true;
+    }
+
+    let sidebar_max = if viewport_w >= 1100.0 {
+        SIDEBAR_MAX_WIDTH
+            .min((viewport_w - min_center - if show_preview { preview_min } else { 0.0 }).max(sidebar_min))
+    } else if show_preview {
+        floor_grid_4(viewport_w * 0.23).clamp(sidebar_min, SIDEBAR_DEFAULT_WIDTH)
+    } else {
+        floor_grid_4(viewport_w * 0.28).clamp(sidebar_min, SIDEBAR_DEFAULT_WIDTH)
+    };
+    let sidebar_default = SIDEBAR_DEFAULT_WIDTH.min(sidebar_max);
+
+    let reserved_sidebar = if show_sidebar { sidebar_max } else { 0.0 };
+    let preview_max = if viewport_w >= 1100.0 {
+        PREVIEW_MAX_WIDTH.min((viewport_w - min_center - reserved_sidebar).max(preview_min))
+    } else if show_sidebar {
+        let cap_by_center = (viewport_w - min_center - reserved_sidebar).max(preview_min);
+        floor_grid_4((viewport_w * 0.34).min(cap_by_center)).clamp(preview_min, PREVIEW_DEFAULT_WIDTH)
+    } else {
+        let cap_by_center = (viewport_w - min_center).max(preview_min);
+        floor_grid_4((viewport_w * 0.40).min(cap_by_center)).clamp(preview_min, PREVIEW_DEFAULT_WIDTH)
+    };
+    let preview_default = PREVIEW_DEFAULT_WIDTH.min(preview_max);
+
+    PanelBudget {
+        show_sidebar,
+        sidebar_default,
+        sidebar_min,
+        sidebar_max,
+        show_preview,
+        preview_default,
+        preview_min,
+        preview_max,
+        sidebar_deferred,
+        preview_deferred,
+    }
+}
+
+pub(crate) fn preview_max_with_sidebar(
+    viewport_w: f32,
+    dual_pane: bool,
+    budget: &PanelBudget,
+    actual_sidebar_w: f32,
+) -> f32 {
+    let min_center = if dual_pane {
+        MIN_CENTER_DUAL
+    } else {
+        MIN_CENTER_SINGLE
+    };
+    let remaining = (viewport_w - min_center - actual_sidebar_w).max(budget.preview_min);
+    budget.preview_max.min(remaining).max(budget.preview_min)
+}
+
+/// Top toolbar filter presentation for the current viewport width.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ToolbarFilterLayout {
+    /// Collapsed to a single search icon button on narrow windows when idle.
+    CollapsedButton,
+    /// Inline filter text field with computed width and trailing gap.
+    Inline { width: f32, gap: f32 },
+}
+
+pub(crate) fn toolbar_filter_layout(
+    viewport_w: f32,
+    preview_left: Option<f32>,
+    avail_right: f32,
+    avail_w: f32,
+    filter_active: bool,
+) -> ToolbarFilterLayout {
+    if viewport_w < 740.0 {
+        if !filter_active {
+            return ToolbarFilterLayout::CollapsedButton;
+        }
+        let max_w = (avail_w - 116.0).clamp(88.0, 128.0);
+        return ToolbarFilterLayout::Inline {
+            width: max_w,
+            gap: 6.0,
+        };
+    }
+    if viewport_w < 960.0 {
+        let max_w = (avail_w - 180.0).clamp(108.0, 160.0);
+        return ToolbarFilterLayout::Inline {
+            width: max_w,
+            gap: 6.0,
+        };
+    }
+    let max_desktop = (avail_w - 220.0).max(120.0);
+    let width = match preview_left {
+        Some(left) => (avail_right - left).clamp(120.0, max_desktop),
+        None => 208.0_f32.min(max_desktop),
+    };
+    ToolbarFilterLayout::Inline { width, gap: 8.0 }
 }
 
 /// Commands that stay active while a text field has keyboard focus. Everything else
@@ -2330,5 +2628,93 @@ mod tab_session_tests {
     fn a_tab_with_only_known_values_keeps_nothing() {
         let tab = open(r#"{"left": "C:/Shoots", "view": "Grid"}"#);
         assert!(tab.stored.is_none());
+    }
+}
+
+#[cfg(test)]
+mod responsive_layout_tests {
+    use super::*;
+
+    #[test]
+    fn panel_budget_preserves_desktop_ranges_and_center_minimum() {
+        let b = compute_panel_budget(1360.0, true, true, false, NarrowPanelPriority::Sidebar);
+        assert!(b.show_sidebar && b.show_preview);
+        assert!(!b.sidebar_deferred && !b.preview_deferred);
+        assert_eq!(b.sidebar_default, 210.0);
+        assert_eq!(b.sidebar_max, 420.0);
+        assert_eq!(b.preview_default, 340.0);
+        assert!(b.preview_max >= 600.0);
+        let pmax = preview_max_with_sidebar(1360.0, false, &b, 210.0);
+        assert!(1360.0 - 210.0 - pmax >= MIN_CENTER_SINGLE);
+    }
+
+    #[test]
+    fn panel_budget_at_900_and_760_shrinks_side_panels_so_center_never_crushes() {
+        for vw in [900.0, 780.0, 760.0] {
+            let b = compute_panel_budget(vw, true, true, false, NarrowPanelPriority::Sidebar);
+            assert!(b.show_sidebar && b.show_preview, "both fit at {vw}");
+            assert!(!b.sidebar_deferred && !b.preview_deferred);
+            let pmax = preview_max_with_sidebar(vw, false, &b, b.sidebar_max);
+            let center = vw - b.sidebar_max - pmax;
+            assert!(
+                center >= MIN_CENTER_SINGLE,
+                "at {vw}px center {center} < {MIN_CENTER_SINGLE} (sidebar={}, preview={})",
+                b.sidebar_max,
+                pmax
+            );
+        }
+    }
+
+    #[test]
+    fn panel_budget_at_640_defers_non_priority_panel_without_losing_user_intent() {
+        let sb_prio = compute_panel_budget(640.0, true, true, false, NarrowPanelPriority::Sidebar);
+        assert!(sb_prio.show_sidebar);
+        assert!(!sb_prio.show_preview);
+        assert!(sb_prio.preview_deferred);
+        assert!(!sb_prio.sidebar_deferred);
+        assert!(640.0 - sb_prio.sidebar_max >= MIN_CENTER_SINGLE);
+
+        let pv_prio = compute_panel_budget(640.0, true, true, false, NarrowPanelPriority::Preview);
+        assert!(!pv_prio.show_sidebar);
+        assert!(pv_prio.show_preview);
+        assert!(pv_prio.sidebar_deferred);
+        assert!(!pv_prio.preview_deferred);
+        assert!(640.0 - pv_prio.preview_max >= MIN_CENTER_SINGLE);
+    }
+
+    #[test]
+    fn panel_budget_dual_pane_reserves_wider_center() {
+        let b = compute_panel_budget(780.0, true, true, true, NarrowPanelPriority::Sidebar);
+        assert!(b.show_sidebar);
+        assert!(!b.show_preview);
+        assert!(b.preview_deferred);
+        assert!(780.0 - b.sidebar_max >= MIN_CENTER_DUAL);
+    }
+
+    #[test]
+    fn toolbar_filter_collapses_when_narrow_and_idle() {
+        assert_eq!(
+            toolbar_filter_layout(640.0, None, 380.0, 240.0, false),
+            ToolbarFilterLayout::CollapsedButton
+        );
+        match toolbar_filter_layout(640.0, None, 380.0, 240.0, true) {
+            ToolbarFilterLayout::Inline { width, .. } => {
+                assert!((88.0..=128.0).contains(&width));
+            }
+            other => panic!("expected compact inline filter when active, got {other:?}"),
+        }
+        match toolbar_filter_layout(780.0, None, 520.0, 384.0, false) {
+            ToolbarFilterLayout::Inline { width, .. } => {
+                assert!((108.0..=160.0).contains(&width));
+            }
+            other => panic!("expected inline filter at 780px, got {other:?}"),
+        }
+        match toolbar_filter_layout(1360.0, None, 1100.0, 964.0, false) {
+            ToolbarFilterLayout::Inline { width, gap } => {
+                assert_eq!(width, 208.0);
+                assert_eq!(gap, 8.0);
+            }
+            other => panic!("expected desktop inline filter at 1360px, got {other:?}"),
+        }
     }
 }

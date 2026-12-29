@@ -787,8 +787,45 @@ fn details_columns(
             });
         }
     }
-    let fixed_width: f32 = columns.iter().skip(1).map(|column| column.width).sum();
-    columns[0].width = (available_width - fixed_width).max(140.0);
+    let min_name_w = 140.0_f32.min(available_width.max(80.0));
+    let fixed_width = |cols: &[DetailsColumn]| -> f32 {
+        cols.iter().skip(1).map(|column| column.width).sum()
+    };
+
+    // On narrow panes, keep Name readable and avoid horizontal overflow by dropping
+    // lower-priority columns progressively (never mutating persisted column widths).
+    if available_width < fixed_width(&columns) + min_name_w {
+        // 1. Drop optional/archive trailing columns first.
+        columns.retain(|c| {
+            matches!(c.label, "Name" | "Date modified" | "Type" | "Size")
+        });
+        // 2. Compact remaining fixed columns slightly if that lets them fit.
+        if available_width < fixed_width(&columns) + min_name_w {
+            for col in columns.iter_mut().skip(1) {
+                match col.label {
+                    "Date modified" => col.width = col.width.min(108.0),
+                    "Type" => col.width = col.width.min(88.0),
+                    "Size" => col.width = col.width.min(76.0),
+                    _ => {}
+                }
+            }
+        }
+        // 3. Drop Type if still tight.
+        if available_width < fixed_width(&columns) + min_name_w {
+            columns.retain(|c| c.label != "Type");
+        }
+        // 4. Drop Date modified if still tight.
+        if available_width < fixed_width(&columns) + min_name_w {
+            columns.retain(|c| c.label != "Date modified");
+        }
+        // 5. Keep only Name on ultra-narrow panes.
+        if available_width < fixed_width(&columns) + min_name_w {
+            columns.retain(|c| c.label == "Name");
+        }
+    }
+
+    let remaining_fixed = fixed_width(&columns);
+    columns[0].width = (available_width - remaining_fixed).max(min_name_w);
     columns
 }
 
@@ -2384,9 +2421,62 @@ fn grid_pill_button(palette: &theme::Palette, label: String, active: bool) -> eg
     .min_size(vec2(0.0, 24.0))
 }
 
+/// Responsive layout parameters for the Grid view toolbar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GridToolbarLayout {
+    pub single_row: bool,
+    pub compact_labels: bool,
+    pub slider_width: f32,
+}
+
+pub(crate) fn grid_toolbar_layout(available_width: f32) -> GridToolbarLayout {
+    GridToolbarLayout {
+        single_row: available_width >= 600.0,
+        compact_labels: available_width < 460.0,
+        slider_width: if available_width >= 520.0 {
+            88.0
+        } else if available_width >= 340.0 {
+            64.0
+        } else {
+            48.0
+        },
+    }
+}
+
+/// Effective grid tile sizing clamped to `available_width` without mutating `thumb_size`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GridMetrics {
+    pub effective_thumb: f32,
+    pub per_row: usize,
+    pub cell_w: f32,
+    pub cell_h: f32,
+    pub pad: f32,
+}
+
+pub(crate) fn grid_metrics(available_width: f32, requested_thumb_size: f32) -> GridMetrics {
+    let pad = 8.0;
+    let label_h = 44.0;
+    let avail_w = available_width.max(64.0);
+    let max_thumb = (avail_w - pad * 2.0).max(32.0);
+    let effective_thumb = requested_thumb_size
+        .clamp(THUMB_MIN, THUMB_MAX)
+        .min(max_thumb);
+    let min_cell_w = effective_thumb + pad * 2.0;
+    let per_row = ((avail_w / min_cell_w).floor() as usize).max(1);
+    let cell_w = (avail_w / per_row as f32).floor().max(1.0);
+    let cell_h = effective_thumb + label_h + pad;
+    GridMetrics {
+        effective_thumb,
+        per_row,
+        cell_w,
+        cell_h,
+        pad,
+    }
+}
+
 fn grid_toolbar(ui: &mut Ui, pane: &mut Pane, id: egui::Id, thumb_size: &mut f32) {
     let palette = theme::palette(ui.ctx());
-    let wide = ui.available_width() >= 580.0;
+    let layout = grid_toolbar_layout(ui.available_width());
 
     let draw_left = |ui: &mut Ui, pane: &mut Pane| {
         // Sort selector pill + ascending/descending toggle.
@@ -2459,12 +2549,13 @@ fn grid_toolbar(ui: &mut Ui, pane: &mut Pane, id: egui::Id, thumb_size: &mut f32
 
         // Existing burst / similar photo stacking toggle.
         let active = pane.similar.enabled();
+        let burst_label = if layout.compact_labels {
+            "Bursts"
+        } else {
+            "Group bursts & similar"
+        };
         let response = ui
-            .add(grid_pill_button(
-                &palette,
-                "Group bursts & similar".to_string(),
-                active,
-            ))
+            .add(grid_pill_button(&palette, burst_label.to_string(), active))
             .on_hover_text("Group images within 2 seconds or with a dHash distance of 6 or less");
         crate::testhook::note_control_rect(ui, "group-similar", response.rect);
         if response.clicked() {
@@ -2500,7 +2591,7 @@ fn grid_toolbar(ui: &mut Ui, pane: &mut Pane, id: egui::Id, thumb_size: &mut f32
         };
         let draw_slider = |ui: &mut Ui, thumb_size: &mut f32| {
             ui.scope(|ui| {
-                ui.spacing_mut().slider_width = 88.0;
+                ui.spacing_mut().slider_width = layout.slider_width;
                 let resp = ui
                     .push_id(id.with("thumb-slider"), |ui| {
                         ui.add(
@@ -2548,7 +2639,7 @@ fn grid_toolbar(ui: &mut Ui, pane: &mut Pane, id: egui::Id, thumb_size: &mut f32
         }
     };
 
-    if wide {
+    if layout.single_row {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             draw_left(ui, pane);
@@ -2558,10 +2649,18 @@ fn grid_toolbar(ui: &mut Ui, pane: &mut Pane, id: egui::Id, thumb_size: &mut f32
             });
         });
     } else {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-            draw_left(ui, pane);
-            draw_size_controls(ui, thumb_size, false);
+        // Two clean rows on narrow panes: left controls on row 1, indivisible thumbnail size
+        // group on row 2 so − / [slider] / + / px never split across lines.
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                draw_left(ui, pane);
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                draw_size_controls(ui, thumb_size, false);
+            });
         });
     }
 }
@@ -3164,8 +3263,8 @@ fn draw_grid_tile(
         false
     };
     let text_rect = Rect::from_min_max(
-        pos2(rect.left() + 4.0, img_rect.bottom() + 4.0),
-        pos2(rect.right() - 4.0, rect.bottom() - 2.0),
+        pos2(inner.left() + 4.0, img_rect.bottom() + 4.0),
+        pos2(inner.right() - 4.0, inner.bottom() - 4.0),
     );
     let label_color = if selected {
         ui.visuals().strong_text_color()
@@ -3174,20 +3273,20 @@ fn draw_grid_tile(
     } else {
         ui.visuals().text_color()
     };
-    let galley = ui.painter().layout(
+    let mut job = egui::text::LayoutJob::single_section(
         entry.name.clone(),
-        FontId::proportional(11.5),
-        label_color,
-        text_rect.width(),
+        egui::text::TextFormat::simple(FontId::proportional(11.5), label_color),
     );
-    p.with_clip_rect(text_rect).galley(
-        pos2(
-            text_rect.center().x - galley.size().x / 2.0,
-            text_rect.top(),
-        ),
-        galley,
-        label_color,
-    );
+    job.halign = Align::Center;
+    job.wrap = egui::text::TextWrapping {
+        max_width: text_rect.width().max(16.0),
+        max_rows: 2,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = ui.painter().layout_job(job);
+    p.with_clip_rect(text_rect)
+        .galley(pos2(text_rect.center().x, text_rect.top()), galley, label_color);
     let description = entry_accessibility_description(
         &entry,
         annotation,
@@ -3278,14 +3377,14 @@ pub fn grid(
     grid_toolbar(ui, pane, id, thumb_size_mut);
     ui.add_space(4.0);
 
-    let thumb_size = *thumb_size_mut;
-    let grid_items = cached_grid_items(ui, id, pane);
-    let pad = 8.0;
-    let label_h = 34.0;
-    let cell = vec2(thumb_size + pad * 2.0, thumb_size + label_h + pad);
     let width = ui.available_width();
-    let per_row = ((width / cell.x).floor() as usize).max(1);
-    let cell_w = width / per_row as f32;
+    let metrics = grid_metrics(width, *thumb_size_mut);
+    let thumb_size = metrics.effective_thumb;
+    let pad = metrics.pad;
+    let per_row = metrics.per_row;
+    let cell_w = metrics.cell_w;
+    let cell = vec2(cell_w, metrics.cell_h);
+    let grid_items = cached_grid_items(ui, id, pane);
     pane_grid_columns_store(ui, id, per_row);
 
     let n = grid_items
@@ -4549,5 +4648,68 @@ mod sectioned_grid_tests {
         );
         assert_eq!(hits.len(), 1);
         assert_eq!(layout.sections[hits[0].0].items[hits[0].1].vis, 4);
+    }
+
+    #[test]
+    fn grid_metrics_clamps_tile_width_to_narrow_pane_without_mutating_setting() {
+        use super::grid_metrics;
+        // Desktop width: 160px tiles fit multiple columns cleanly.
+        let wide = grid_metrics(800.0, 160.0);
+        assert_eq!(wide.effective_thumb, 160.0);
+        assert_eq!(wide.per_row, 4);
+        assert!(wide.cell_w * wide.per_row as f32 <= 800.0);
+
+        // Narrow pane smaller than requested 256px thumb: shrinks effective thumb to fit.
+        let narrow = grid_metrics(200.0, 256.0);
+        assert_eq!(narrow.per_row, 1);
+        assert!(narrow.effective_thumb + narrow.pad * 2.0 <= 200.0);
+        assert!(narrow.cell_w <= 200.0);
+
+        // Ultra-narrow pane: never produces 0 columns or overflow.
+        let tiny = grid_metrics(100.0, 160.0);
+        assert_eq!(tiny.per_row, 1);
+        assert!(tiny.effective_thumb + tiny.pad * 2.0 <= 100.0);
+    }
+
+    #[test]
+    fn grid_toolbar_layout_switches_cleanly_at_breakpoints() {
+        use super::grid_toolbar_layout;
+        let desktop = grid_toolbar_layout(800.0);
+        assert!(desktop.single_row);
+        assert!(!desktop.compact_labels);
+        assert_eq!(desktop.slider_width, 88.0);
+
+        let medium = grid_toolbar_layout(500.0);
+        assert!(!medium.single_row);
+        assert!(!medium.compact_labels);
+        assert_eq!(medium.slider_width, 64.0);
+
+        let narrow = grid_toolbar_layout(320.0);
+        assert!(!narrow.single_row);
+        assert!(narrow.compact_labels);
+        assert_eq!(narrow.slider_width, 48.0);
+    }
+
+    #[test]
+    fn details_columns_fit_within_narrow_panes_without_overflow() {
+        use super::{DETAILS_WIDTHS_DEFAULT, details_columns};
+        // Desktop keeps all columns including optional ones.
+        let desktop = details_columns(900.0, DETAILS_WIDTHS_DEFAULT, true, true, false);
+        assert_eq!(desktop.len(), 6);
+        let sum: f32 = desktop.iter().map(|c| c.width).sum();
+        assert!((sum - 900.0).abs() < 1.0);
+
+        // Narrow pane (320px) keeps Name readable and drops low-priority columns so total <= 320.
+        let narrow = details_columns(320.0, DETAILS_WIDTHS_DEFAULT, true, true, false);
+        assert_eq!(narrow[0].label, "Name");
+        assert!(narrow[0].width >= 140.0);
+        let narrow_sum: f32 = narrow.iter().map(|c| c.width).sum();
+        assert!(narrow_sum <= 320.5, "narrow details sum {narrow_sum} exceeded 320");
+
+        // Very narrow pane (180px) keeps only Name at full width.
+        let tiny = details_columns(180.0, DETAILS_WIDTHS_DEFAULT, false, false, false);
+        assert_eq!(tiny.len(), 1);
+        assert_eq!(tiny[0].label, "Name");
+        assert!((tiny[0].width - 180.0).abs() < 1.0);
     }
 }
