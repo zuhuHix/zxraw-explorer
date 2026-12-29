@@ -174,7 +174,11 @@ fn parse_html(
     let mut images_loaded = 0usize;
 
     // Quick scan for 3D / WebGL indicators (zero execution!).
-    let sample = &html[..html.len().min(256 * 1024)];
+    let mut sample_end = html.len().min(256 * 1024);
+    while sample_end > 0 && !html.is_char_boundary(sample_end) {
+        sample_end -= 1;
+    }
+    let sample = &html[..sample_end];
     let sample_lower = sample.to_ascii_lowercase();
     if sample_lower.contains("three.js")
         || sample_lower.contains("three.module")
@@ -1267,4 +1271,29 @@ fn collapse_ws(s: &str) -> String {
         out.pop();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_over_256k_with_multibyte_utf8_at_boundary_does_not_panic() {
+        let prefix = "<!doctype html><html><head><title>UTF8</title></head><body><p>";
+        let pad_len = (256 * 1024) - prefix.len() - 1;
+        let mut html = String::with_capacity(256 * 1024 + 64);
+        html.push_str(prefix);
+        html.extend(std::iter::repeat_n('a', pad_len));
+        // 4-byte UTF-8 character straddling byte offset 262_144 (bytes 262_143..262_147).
+        html.push('\u{1F980}');
+        html.push_str("</p></body></html>");
+        assert!(!html.is_char_boundary(256 * 1024));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("utf8-boundary.html");
+        std::fs::write(&path, html.as_bytes()).unwrap();
+
+        let img = render_html_thumbnail(&path, 256, &DecodeLimits::default(), None).unwrap();
+        assert_eq!((img.width(), img.height()), (256, 192));
+    }
 }

@@ -169,8 +169,8 @@ impl Canvas {
         }
         let x0 = x.max(0);
         let y0 = y.max(0);
-        let x1 = (x + w).min(self.width as i32);
-        let y1 = (y + h).min(self.height as i32);
+        let x1 = x.saturating_add(w).min(self.width as i32);
+        let y1 = y.saturating_add(h).min(self.height as i32);
         for py in y0..y1 {
             for px in x0..x1 {
                 self.blend_pixel(px, py, c);
@@ -182,10 +182,18 @@ impl Canvas {
         if w <= 0 || h <= 0 || t <= 0 {
             return;
         }
+        let t = t.min(w).min(h);
+        let inner_h = h.saturating_sub(t.saturating_mul(2)).max(0);
         self.fill_rect(x, y, w, t, c);
-        self.fill_rect(x, y + h - t, w, t, c);
-        self.fill_rect(x, y + t, t, (h - 2 * t).max(0), c);
-        self.fill_rect(x + w - t, y + t, t, (h - 2 * t).max(0), c);
+        self.fill_rect(x, y.saturating_add(h).saturating_sub(t), w, t, c);
+        self.fill_rect(x, y.saturating_add(t), t, inner_h, c);
+        self.fill_rect(
+            x.saturating_add(w).saturating_sub(t),
+            y.saturating_add(t),
+            t,
+            inner_h,
+            c,
+        );
     }
 
     pub fn fill_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, c: Rgba) {
@@ -199,23 +207,27 @@ impl Canvas {
         }
         let x0 = x.max(0);
         let y0 = y.max(0);
-        let x1 = (x + w).min(self.width as i32);
-        let y1 = (y + h).min(self.height as i32);
+        let x1 = x.saturating_add(w).min(self.width as i32);
+        let y1 = y.saturating_add(h).min(self.height as i32);
+        let x_left_c = x.saturating_add(r);
+        let x_right_c = x.saturating_add(w).saturating_sub(r);
+        let y_top_c = y.saturating_add(r);
+        let y_bot_c = y.saturating_add(h).saturating_sub(r);
         let rf = r as f32;
         for py in y0..y1 {
-            let cy = if py < y + r {
-                (y + r) as f32 - 0.5
-            } else if py >= y + h - r {
-                (y + h - r) as f32 - 0.5
+            let cy = if py < y_top_c {
+                y_top_c as f32 - 0.5
+            } else if py >= y_bot_c {
+                y_bot_c as f32 - 0.5
             } else {
                 py as f32
             };
             let dy = py as f32 - cy;
             for px in x0..x1 {
-                let cx = if px < x + r {
-                    (x + r) as f32 - 0.5
-                } else if px >= x + w - r {
-                    (x + w - r) as f32 - 0.5
+                let cx = if px < x_left_c {
+                    x_left_c as f32 - 0.5
+                } else if px >= x_right_c {
+                    x_right_c as f32 - 0.5
                 } else {
                     px as f32
                 };
@@ -2402,6 +2414,7 @@ fn parse_xlsx_top_rows<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Vec<Vec<
     let mut cur_row: Vec<String> = Vec::new();
     let mut cell_type = String::new();
     let mut cell_col: Option<usize> = None;
+    let mut cell_has_ref = false;
     let mut in_v = false;
     let mut in_t = false;
     let mut cell_text = String::new();
@@ -2415,6 +2428,7 @@ fn parse_xlsx_top_rows<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Vec<Vec<
                 "c" => {
                     cell_type.clear();
                     cell_col = None;
+                    cell_has_ref = false;
                     cell_text.clear();
                     for a in e.attributes().flatten() {
                         let k = local_xml_name(a.key.as_ref());
@@ -2422,6 +2436,7 @@ fn parse_xlsx_top_rows<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Vec<Vec<
                             if k == "t" {
                                 cell_type = v.into_owned();
                             } else if k == "r" {
+                                cell_has_ref = true;
                                 cell_col = parse_xlsx_col_index(&v);
                             }
                         }
@@ -2458,7 +2473,7 @@ fn parse_xlsx_top_rows<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Vec<Vec<
                             }
                             cur_row[col] = resolved;
                         }
-                    } else if cur_row.len() < 8 {
+                    } else if !cell_has_ref && cur_row.len() < 8 {
                         cur_row.push(resolved);
                     }
                 }
@@ -2484,7 +2499,11 @@ fn parse_xlsx_col_index(cell_ref: &str) -> Option<usize> {
     for b in cell_ref.bytes() {
         if b.is_ascii_alphabetic() {
             any = true;
-            col = col * 26 + ((b.to_ascii_uppercase() - b'A') as usize + 1);
+            let digit = (b.to_ascii_uppercase() - b'A') as usize + 1;
+            col = col.checked_mul(26)?.checked_add(digit)?;
+            if col > 8 {
+                return None;
+            }
         } else {
             break;
         }
@@ -2901,5 +2920,41 @@ mod tests {
         assert_eq!(join_zip_rel("OEBPS", "images/cover.png").as_deref(), Some("OEBPS/images/cover.png"));
         assert_eq!(join_zip_rel("OEBPS/text", "../images/cover.png").as_deref(), Some("OEBPS/images/cover.png"));
         assert_eq!(join_zip_rel("OEBPS", "../../etc/passwd"), None);
+    }
+
+    #[test]
+    fn svg_huge_rect_coords_and_stroke_do_not_overflow() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100">
+            <rect x="10" y="0" width="1e12" height="100" stroke="blue" stroke-width="1e10" fill="red"/>
+            <rect x="10" y="0" width="1e12" height="100" rx="1e9" fill="green"/>
+        </svg>"##;
+        let img = render_svg_pure_rust(svg, 200).unwrap();
+        assert_eq!(img.dimensions(), (200, 100));
+    }
+
+    #[test]
+    fn xlsx_col_index_rejects_overflow_and_wide_columns() {
+        assert_eq!(parse_xlsx_col_index("A1"), Some(0));
+        assert_eq!(parse_xlsx_col_index("H99"), Some(7));
+        assert_eq!(parse_xlsx_col_index("I1"), None);
+        assert_eq!(parse_xlsx_col_index("AAAAAAAAAAAAAAA1"), None);
+
+        // End-to-end worksheet XML with an overflowing column ref must not panic.
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            std::io::Write::write_all(
+                &mut z,
+                br#"<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1"><v>ok</v></c><c r="AAAAAAAAAAAAAAA1"><v>overflow</v></c></row></sheetData></worksheet>"#,
+            )
+            .unwrap();
+            z.finish().unwrap();
+        }
+        buf.set_position(0);
+        let mut archive = zip::ZipArchive::new(buf).unwrap();
+        let rows = parse_xlsx_top_rows(&mut archive);
+        assert_eq!(rows, vec![vec!["ok".to_string()]]);
     }
 }
