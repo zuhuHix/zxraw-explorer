@@ -605,7 +605,7 @@ impl ZxrawApp {
                 );
                 self.active += 1;
             }
-            CloseTab => self.close_tab(self.active),
+            CloseTab => self.close_tab(self.active, ctx),
             NextTab => self.active = (self.active + 1) % self.tabs.len(),
             PrevTab => self.active = (self.active + self.tabs.len() - 1) % self.tabs.len(),
             ToggleDualPane => {
@@ -737,8 +737,9 @@ impl ZxrawApp {
         }
     }
 
-    fn close_tab(&mut self, i: usize) {
+    fn close_tab(&mut self, i: usize, ctx: &egui::Context) {
         if self.tabs.len() <= 1 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
         self.tabs.remove(i);
@@ -1059,7 +1060,7 @@ impl ZxrawApp {
                 self.active = i;
             }
             if let Some(i) = close {
-                self.close_tab(i);
+                self.close_tab(i, ui.ctx());
             }
             if icons::button(ui, Icon::Plus, "New tab", false, true)
                 .on_hover_text(crate::commands::tooltip(
