@@ -131,6 +131,7 @@ fn draw_crumb(
     is_current: bool,
     label: &str,
     target: &Path,
+    max_width: Option<f32>,
     nav: &mut Option<PathBuf>,
     add_network: &mut Option<PathBuf>,
     drop_transfer: &mut Option<(Vec<PathBuf>, PathBuf, bool)>,
@@ -140,12 +141,22 @@ fn draw_crumb(
     } else {
         RichText::new(label).color(palette.text_muted)
     };
-    let r = ui.add(
-        egui::Button::new(text)
-            .frame_when_inactive(false)
-            .corner_radius(CornerRadius::same(6))
-            .min_size(vec2(0.0, 22.0)),
-    );
+    let mut button = egui::Button::new(text)
+        .frame_when_inactive(false)
+        .corner_radius(CornerRadius::same(6))
+        .min_size(vec2(0.0, 22.0));
+    if max_width.is_some() {
+        button = button.truncate();
+    }
+    let r = if let Some(max_w) = max_width {
+        ui.scope(|ui| {
+            ui.set_max_width(max_w.max(24.0));
+            ui.add(button)
+        })
+        .inner
+    } else {
+        ui.add(button)
+    };
     let (hovering, transfer) = crate::dnd::folder_drop(&r, target);
     if hovering {
         ui.painter().rect_stroke(
@@ -187,9 +198,12 @@ pub fn address_bar(app: &mut ZxrawApp, ui: &mut Ui) {
         let mut start_edit = false;
 
         frame.show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            let bar_w = ui.available_width();
+            ui.set_min_width(bar_w);
+            ui.set_max_width(bar_w);
             ui.set_min_height(24.0);
-            let avail_w = (ui.available_width() - 28.0).max(80.0);
+            ui.shrink_clip_rect(ui.max_rect());
+            let avail_w = (bar_w - 20.0).max(40.0);
             let segs = segments(&path);
             let font = FontId::proportional(13.0);
             let seg_widths: Vec<f32> = segs
@@ -216,6 +230,7 @@ pub fn address_bar(app: &mut ZxrawApp, ui: &mut Ui) {
                             0 == last_idx,
                             label,
                             target,
+                            None,
                             &mut nav,
                             &mut add_network,
                             &mut drop_transfer,
@@ -245,12 +260,15 @@ pub fn address_bar(app: &mut ZxrawApp, ui: &mut Ui) {
                         });
                     for (offset, (label, target)) in segs[range.end..].iter().enumerate() {
                         paint_chevron(ui, sep_col);
+                        let is_last = range.end + offset == last_idx;
+                        let max_w = is_last.then(|| (ui.available_width() - 16.0).max(24.0));
                         draw_crumb(
                             ui,
                             palette,
-                            range.end + offset == last_idx,
+                            is_last,
                             label,
                             target,
+                            max_w,
                             &mut nav,
                             &mut add_network,
                             &mut drop_transfer,
@@ -261,12 +279,15 @@ pub fn address_bar(app: &mut ZxrawApp, ui: &mut Ui) {
                         if idx > 0 {
                             paint_chevron(ui, sep_col);
                         }
+                        let is_last = idx == last_idx;
+                        let max_w = is_last.then(|| (ui.available_width() - 16.0).max(24.0));
                         draw_crumb(
                             ui,
                             palette,
-                            idx == last_idx,
+                            is_last,
                             label,
                             target,
+                            max_w,
                             &mut nav,
                             &mut add_network,
                             &mut drop_transfer,
@@ -274,7 +295,7 @@ pub fn address_bar(app: &mut ZxrawApp, ui: &mut Ui) {
                     }
                 }
                 // Click on the blank part of the bar to edit.
-                let rest_w = ui.available_width().max(16.0);
+                let rest_w = ui.available_width().max(12.0);
                 let rest = ui.allocate_response(vec2(rest_w, 22.0), Sense::click());
                 if rest.clicked() {
                     start_edit = true;
