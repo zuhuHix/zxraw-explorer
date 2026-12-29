@@ -64,7 +64,12 @@ workflow makes a **draft** release. A person checks it and publishes it.
 
 ## Building locally instead
 
-* Windows: `packaging\release.ps1 -Version x.y.z` builds and tests everything and prints the
+* **Fast cross-machine release (~1–2 min warm):** `packaging/release-fast.sh x.y.z` (add `--publish`
+  to publish immediately) builds Windows on `pc-hummer` and Linux inside an Ubuntu 24.04 Docker
+  container on `gl752v` in parallel using permanent warm Cargo caches, verifies all six SHA-256
+  checksums locally, and uploads straight to GitHub Releases. Published releases are automatically
+  skipped by `release.yml`.
+* Windows only: `packaging\release.ps1 -Version x.y.z` builds and tests everything and prints the
   `gh release create` command (see its header).
-* Linux: `packaging/release-linux.sh x.y.z` builds the Linux files for a version already set in
+* Linux only: `packaging/release-linux.sh x.y.z` builds the Linux files for a version already set in
   the tree and prints the `gh release upload` command. See `packaging/linux/README.md`.
