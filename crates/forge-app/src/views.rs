@@ -2422,24 +2422,14 @@ fn grid_pill_button(palette: &theme::Palette, label: String, active: bool) -> eg
 }
 
 /// Responsive layout parameters for the Grid view toolbar.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GridToolbarLayout {
-    pub single_row: bool,
     pub compact_labels: bool,
-    pub slider_width: f32,
 }
 
 pub(crate) fn grid_toolbar_layout(available_width: f32) -> GridToolbarLayout {
     GridToolbarLayout {
-        single_row: available_width >= 600.0,
         compact_labels: available_width < 460.0,
-        slider_width: if available_width >= 520.0 {
-            88.0
-        } else if available_width >= 340.0 {
-            64.0
-        } else {
-            48.0
-        },
     }
 }
 
@@ -2474,11 +2464,13 @@ pub(crate) fn grid_metrics(available_width: f32, requested_thumb_size: f32) -> G
     }
 }
 
-fn grid_toolbar(ui: &mut Ui, pane: &mut Pane, id: egui::Id, thumb_size: &mut f32) {
+fn grid_toolbar(ui: &mut Ui, pane: &mut Pane) {
     let palette = theme::palette(ui.ctx());
     let layout = grid_toolbar_layout(ui.available_width());
 
-    let draw_left = |ui: &mut Ui, pane: &mut Pane| {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+
         // Sort selector pill + ascending/descending toggle.
         let sort_btn = ui
             .add(grid_pill_button(
@@ -2574,95 +2566,7 @@ fn grid_toolbar(ui: &mut Ui, pane: &mut Pane, id: egui::Id, thumb_size: &mut f32
                     .color(palette.text_muted),
             );
         }
-    };
-
-    let draw_size_controls = |ui: &mut Ui, thumb_size: &mut f32, rtl: bool| {
-        let draw_minus = |ui: &mut Ui, thumb_size: &mut f32| {
-            if ui
-                .add(
-                    grid_pill_button(&palette, "\u{2212}".to_string(), false)
-                        .min_size(vec2(24.0, 24.0)),
-                )
-                .on_hover_text("Smaller thumbnails")
-                .clicked()
-            {
-                *thumb_size = (*thumb_size / 1.2).clamp(THUMB_MIN, THUMB_MAX).round();
-            }
-        };
-        let draw_slider = |ui: &mut Ui, thumb_size: &mut f32| {
-            ui.scope(|ui| {
-                ui.spacing_mut().slider_width = layout.slider_width;
-                let resp = ui
-                    .push_id(id.with("thumb-slider"), |ui| {
-                        ui.add(
-                            egui::Slider::new(thumb_size, THUMB_MIN..=THUMB_MAX)
-                                .show_value(false)
-                                .step_by(8.0),
-                        )
-                    })
-                    .inner
-                    .on_hover_text("Thumbnail size (also Ctrl+scroll)");
-                crate::testhook::note_control_rect(ui, "thumb-size-slider", resp.rect);
-            });
-        };
-        let draw_plus = |ui: &mut Ui, thumb_size: &mut f32| {
-            if ui
-                .add(
-                    grid_pill_button(&palette, "+".to_string(), false)
-                        .min_size(vec2(24.0, 24.0)),
-                )
-                .on_hover_text("Larger thumbnails")
-                .clicked()
-            {
-                *thumb_size = (*thumb_size * 1.2).clamp(THUMB_MIN, THUMB_MAX).round();
-            }
-        };
-        let draw_readout = |ui: &mut Ui, thumb_size: f32| {
-            ui.label(
-                egui::RichText::new(format!("{}px", thumb_size.round() as u32))
-                    .small()
-                    .monospace()
-                    .color(palette.text_muted),
-            )
-            .on_hover_text("Thumbnail size (also Ctrl+scroll)");
-        };
-        if rtl {
-            draw_readout(ui, *thumb_size);
-            draw_plus(ui, thumb_size);
-            draw_slider(ui, thumb_size);
-            draw_minus(ui, thumb_size);
-        } else {
-            draw_minus(ui, thumb_size);
-            draw_slider(ui, thumb_size);
-            draw_plus(ui, thumb_size);
-            draw_readout(ui, *thumb_size);
-        }
-    };
-
-    if layout.single_row {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            draw_left(ui, pane);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                draw_size_controls(ui, thumb_size, true);
-            });
-        });
-    } else {
-        // Two clean rows on narrow panes: left controls on row 1, indivisible thumbnail size
-        // group on row 2 so − / [slider] / + / px never split across lines.
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                draw_left(ui, pane);
-            });
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                draw_size_controls(ui, thumb_size, false);
-            });
-        });
-    }
+    });
 }
 
 struct GridSection {
@@ -3374,7 +3278,7 @@ pub fn grid(
     // Nothing inside an archive can be read for grouping (yet).
     let groupable: &[FileEntry] = if pane.in_archive() { &[] } else { &pane.entries };
     pane.similar.tick(groupable, !pane.is_loading(), ui.ctx());
-    grid_toolbar(ui, pane, id, thumb_size_mut);
+    grid_toolbar(ui, pane);
     ui.add_space(4.0);
 
     let width = ui.available_width();
@@ -4674,20 +4578,10 @@ mod sectioned_grid_tests {
     #[test]
     fn grid_toolbar_layout_switches_cleanly_at_breakpoints() {
         use super::grid_toolbar_layout;
-        let desktop = grid_toolbar_layout(800.0);
-        assert!(desktop.single_row);
-        assert!(!desktop.compact_labels);
-        assert_eq!(desktop.slider_width, 88.0);
-
-        let medium = grid_toolbar_layout(500.0);
-        assert!(!medium.single_row);
-        assert!(!medium.compact_labels);
-        assert_eq!(medium.slider_width, 64.0);
-
-        let narrow = grid_toolbar_layout(320.0);
-        assert!(!narrow.single_row);
-        assert!(narrow.compact_labels);
-        assert_eq!(narrow.slider_width, 48.0);
+        assert!(!grid_toolbar_layout(800.0).compact_labels);
+        assert!(!grid_toolbar_layout(460.0).compact_labels);
+        assert!(grid_toolbar_layout(459.0).compact_labels);
+        assert!(grid_toolbar_layout(320.0).compact_labels);
     }
 
     #[test]
