@@ -803,11 +803,13 @@ pub fn sidebar_row(app: &mut ZxrawApp, ui: &mut Ui) {
     let open = app.sidebar.trash.open;
     let button = if open {
         egui::Button::new(text)
+            .truncate()
             .selected(true)
             .fill(theme::palette(ui.ctx()).nav_selected)
             .stroke(egui::Stroke::NONE)
     } else {
         egui::Button::new(text)
+            .truncate()
             .selected(false)
             .frame_when_inactive(false)
     };

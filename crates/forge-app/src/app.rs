@@ -1727,7 +1727,9 @@ impl eframe::App for ZxrawApp {
                 .resizable(true)
                 .default_size(210.0)
                 .size_range(140.0..=420.0)
-                .show(ui, |ui| crate::sidebar::show(self, ui));
+                .show(ui, |ui| {
+                    theme::clip_to_width(ui, |ui| crate::sidebar::show(self, ui))
+                });
         }
         if self.show_preview {
             egui::Panel::right("preview")

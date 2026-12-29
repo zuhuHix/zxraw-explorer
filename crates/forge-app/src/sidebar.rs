@@ -439,11 +439,13 @@ fn nav_item(
     // colour, so the sidebar stays calm next to the file list's selection.
     let button = if current {
         egui::Button::new(text)
+            .truncate()
             .selected(true)
             .fill(theme::palette(ui.ctx()).nav_selected)
             .stroke(egui::Stroke::NONE)
     } else {
         egui::Button::new(text)
+            .truncate()
             .selected(false)
             .frame_when_inactive(false)
     };
@@ -551,7 +553,14 @@ enum PinEdit {
 fn pins_list(app: &mut ZxrawApp, ui: &mut Ui) {
     let pins = app.settings.pins.clone();
     if pins.is_empty() {
-        ui.label(RichText::new("Drop files or folders here to pin them").weak().small());
+        ui.add(
+            egui::Label::new(
+                RichText::new("Drop files or folders here to pin them")
+                    .weak()
+                    .small(),
+            )
+            .wrap(),
+        );
         return;
     }
     let current = app.pane().path.clone();
@@ -655,11 +664,13 @@ fn pin_row(ui: &mut Ui, index: usize, pin: &Pin, status: PinStatus, current: boo
     };
     let button = if current {
         egui::Button::new(text)
+            .truncate()
             .selected(true)
             .fill(theme::palette(ui.ctx()).nav_selected)
             .stroke(egui::Stroke::NONE)
     } else {
         egui::Button::new(text)
+            .truncate()
             .selected(false)
             .frame_when_inactive(false)
     };
@@ -775,7 +786,7 @@ fn collections_section(app: &mut ZxrawApp, ui: &mut Ui) {
         return;
     }
     if collections.is_empty() {
-        ui.label(RichText::new("No collections yet").weak().small());
+        ui.add(egui::Label::new(RichText::new("No collections yet").weak().small()).wrap());
         return;
     }
     for collection in collections.iter().take(8) {
@@ -784,7 +795,8 @@ fn collections_section(app: &mut ZxrawApp, ui: &mut Ui) {
             forge_db::CollectionKind::Smart => "⌕",
         };
         if ui
-            .selectable_label(false, format!("{marker}  {}", collection.name))
+            .add(egui::Button::selectable(false, format!("{marker}  {}", collection.name)).truncate())
+            .on_hover_text(&collection.name)
             .clicked()
         {
             crate::collections_ui::open_collection(app, collection.id);
@@ -833,6 +845,7 @@ fn drives_section(app: &mut ZxrawApp, ui: &mut Ui) {
                 .add_enabled(
                     !is_busy,
                     egui::Button::new(text)
+                        .truncate()
                         .frame_when_inactive(false)
                         .min_size(egui::vec2(ui.available_width(), 0.0)),
                 )
@@ -854,56 +867,58 @@ fn drives_section(app: &mut ZxrawApp, ui: &mut Ui) {
         }
 
         if !d.available {
-            ui.label(
-                RichText::new(format!("{icon}  {label}  (unavailable)")).color(theme::muted(ui)),
-            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("{icon}  {label}  (unavailable)"))
+                        .color(theme::muted(ui)),
+                )
+                .truncate(),
+            )
+            .on_hover_text(&root_display);
             continue;
         }
 
         let show_eject = d.can_eject || d.can_unmount;
         let row_resp = if show_eject {
-            ui.horizontal(|ui| {
-                let eject_w = 24.0;
-                let main_w = (ui.available_width() - eject_w - 4.0).max(40.0);
-                let current = app.pane().path == d.root;
-                let text = format!("{icon}  {label}");
-                let button = if current {
-                    egui::Button::new(text)
-                        .selected(true)
-                        .fill(theme::palette(ui.ctx()).nav_selected)
-                        .stroke(egui::Stroke::NONE)
-                } else {
-                    egui::Button::new(text)
-                        .selected(false)
-                        .frame_when_inactive(false)
-                };
-                let r = ui.add(button.min_size(egui::vec2(main_w, 0.0)));
-                if current {
-                    theme::paint_indicator(ui, r.rect, true);
-                }
-                let r = r.on_hover_text(&root_display);
-                if r.clicked() {
-                    app.navigate(d.root.clone());
-                }
-                if r.middle_clicked() {
-                    action_new_tab = Some(d.root.clone());
-                }
-                folder_drop(app, ui, &r, &d.root);
-
-                let tip = if d.can_eject {
-                    format!("Safely eject {label}")
-                } else {
-                    format!("Unmount {label}")
-                };
-                let eject_btn = ui
-                    .add_enabled(!is_busy, theme::ghost_button("⏏"))
-                    .on_hover_text(tip);
-                if eject_btn.clicked() {
-                    action_unmount = Some((d.clone(), d.can_eject));
-                }
-                r
-            })
-            .inner
+            let tip = if d.can_eject {
+                format!("Safely eject {label}")
+            } else {
+                format!("Unmount {label}")
+            };
+            let (r, eject_clicked) =
+                row_with_trailing_button(ui, !is_busy, "⏏", &tip, |ui, main_w| {
+                    let current = app.pane().path == d.root;
+                    let text = format!("{icon}  {label}");
+                    let button = if current {
+                        egui::Button::new(text)
+                            .truncate()
+                            .selected(true)
+                            .fill(theme::palette(ui.ctx()).nav_selected)
+                            .stroke(egui::Stroke::NONE)
+                    } else {
+                        egui::Button::new(text)
+                            .truncate()
+                            .selected(false)
+                            .frame_when_inactive(false)
+                    };
+                    let r = ui.add(button.min_size(egui::vec2(main_w, 0.0)));
+                    if current {
+                        theme::paint_indicator(ui, r.rect, true);
+                    }
+                    let r = r.on_hover_text(&root_display);
+                    if r.clicked() {
+                        app.navigate(d.root.clone());
+                    }
+                    if r.middle_clicked() {
+                        action_new_tab = Some(d.root.clone());
+                    }
+                    folder_drop(app, ui, &r, &d.root);
+                    r
+                });
+            if eject_clicked {
+                action_unmount = Some((d.clone(), d.can_eject));
+            }
+            r
         } else {
             nav_item(app, ui, icon, &label, &d.root, None)
         };
@@ -942,7 +957,7 @@ fn drives_section(app: &mut ZxrawApp, ui: &mut Ui) {
             let used = 1.0 - d.free as f32 / d.total as f32;
             // A slim track with an accent gradient (red when nearly full).
             let (rect, bar) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width() - 8.0, 4.0),
+                egui::vec2((ui.available_width() - 8.0).max(0.0), 4.0),
                 Sense::hover(),
             );
             let painter = ui.painter();
@@ -963,7 +978,8 @@ fn drives_section(app: &mut ZxrawApp, ui: &mut Ui) {
             theme::paint_hgradient(&painter.with_clip_rect(filled), rect, from, to);
             bar.on_hover_text(&text);
             ui.add_space(-ui.spacing().item_spacing.y * 0.5);
-            ui.label(RichText::new(text).small().weak());
+            ui.add(egui::Label::new(RichText::new(&text).small().weak()).truncate())
+                .on_hover_text(&text);
         }
     }
 
@@ -1009,6 +1025,47 @@ pub(crate) struct Header {
 /// a button take the same space.
 const HEADER_HEIGHT: f32 = 24.0;
 
+/// Lays out a sidebar row with a trailing icon button (such as eject / unmount) strictly
+/// within `ui.available_width()`. The trailing button is placed from the right first so its
+/// actual width is subtracted before laying out `main`, preventing long labels or wide icons
+/// from pushing the button off-screen or ratcheting the sidebar wider.
+pub(crate) fn row_with_trailing_button<R>(
+    ui: &mut Ui,
+    trailing_enabled: bool,
+    trailing_icon: &str,
+    trailing_tip: &str,
+    main: impl FnOnce(&mut Ui, f32) -> R,
+) -> (R, bool) {
+    const GAP: f32 = 4.0;
+    let total_w = ui.available_width();
+    let row_h = ui.spacing().interact_size.y.max(28.0);
+    ui.allocate_ui_with_layout(
+        egui::vec2(total_w, row_h),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            let clicked = ui
+                .add_enabled(trailing_enabled, theme::ghost_button(trailing_icon))
+                .on_hover_text(trailing_tip)
+                .clicked();
+            let main_w = ui.available_width().max(1.0);
+            let main_h = ui.spacing().interact_size.y;
+            let main_resp = ui
+                .allocate_ui_with_layout(
+                    egui::vec2(main_w, main_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(main_w);
+                        main(ui, main_w)
+                    },
+                )
+                .inner;
+            (main_resp, clicked)
+        },
+    )
+    .inner
+}
+
 /// One section header row, used by every sidebar section so they line up the same way: the
 /// title in small muted capitals, a disclosure arrow after it when `open` is given, and an
 /// optional ghost `button` (an icon such as "+" or "⋯") at the right end. Everything is centred
@@ -1022,35 +1079,44 @@ pub(crate) fn header_row(
     let width = ui.available_width();
     ui.allocate_ui_with_layout(
         egui::vec2(width, HEADER_HEIGHT),
-        egui::Layout::left_to_right(egui::Align::Center),
+        egui::Layout::right_to_left(egui::Align::Center),
         |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             ui.set_min_size(egui::vec2(width, HEADER_HEIGHT));
-            let mut title = ui.add(
-                egui::Label::new(
-                    RichText::new(title.to_uppercase())
-                        .small()
-                        .strong()
-                        .color(theme::muted(ui)),
+            let button = button.map(|icon| ui.add(theme::ghost_button(icon)));
+            let title_w = ui.available_width().max(1.0);
+            let title = ui
+                .allocate_ui_with_layout(
+                    egui::vec2(title_w, HEADER_HEIGHT),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let mut title = ui.add(
+                            egui::Label::new(
+                                RichText::new(title.to_uppercase())
+                                    .small()
+                                    .strong()
+                                    .color(theme::muted(ui)),
+                            )
+                            .truncate()
+                            .selectable(false)
+                            .sense(Sense::click()),
+                        );
+                        if let Some(open) = open {
+                            let (_, arrow) =
+                                ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::click());
+                            egui::collapsing_header::paint_default_icon(
+                                ui,
+                                if open { 1.0 } else { 0.0 },
+                                &arrow,
+                            );
+                            title = title.union(arrow);
+                            title = title.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        }
+                        title
+                    },
                 )
-                .selectable(false)
-                .sense(Sense::click()),
-            );
-            if let Some(open) = open {
-                let (_, arrow) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::click());
-                egui::collapsing_header::paint_default_icon(
-                    ui,
-                    if open { 1.0 } else { 0.0 },
-                    &arrow,
-                );
-                title = title.union(arrow);
-                title = title.on_hover_cursor(egui::CursorIcon::PointingHand);
-            }
-            let button = button.map(|icon| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add(theme::ghost_button(icon))
-                })
-                .inner
-            });
+                .inner;
             Header { title, button }
         },
     )
@@ -1474,5 +1540,203 @@ mod pin_tests {
     fn local_path_with_unknown_kind_asks_the_disk() {
         assert!(pin_is_file(None, None, false, || true));
         assert!(!pin_is_file(None, None, false, || false));
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use crate::settings::Accent;
+
+    fn run_sidebar_frame(
+        ctx: &egui::Context,
+        raw_input: egui::RawInput,
+        clip: bool,
+    ) -> (egui::Rect, f32, f32) {
+        let mut panel_rect = egui::Rect::NOTHING;
+        let mut content_max_x = 0.0_f32;
+        let mut scroll_inner_right = 0.0_f32;
+
+        let mut output = ctx.run_ui(raw_input, |ui| {
+            let panel = egui::Panel::left("sidebar")
+                .frame(theme::sidebar_frame(ctx))
+                .show_separator_line(false)
+                .resizable(true)
+                .default_size(210.0)
+                .size_range(140.0..=420.0)
+                .show(ui, |ui| {
+                    let mut draw = |ui: &mut Ui| {
+                        let out = egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                header_row(ui, "Quick access", None, None);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("Drop files or folders here to pin them")
+                                            .weak()
+                                            .small(),
+                                    )
+                                    .wrap(),
+                                );
+                                header_row(ui, "Collections", Some(false), Some("⋯"));
+                                header_row(ui, "Network", None, Some("+"));
+                                row_with_trailing_button(
+                                    ui,
+                                    true,
+                                    "⏏",
+                                    "Unmount NAS",
+                                    |ui, main_w| {
+                                        ui.add(
+                                            egui::Button::new(
+                                                "   🖧  extremely-long-network-share-name on server.local",
+                                            )
+                                            .truncate()
+                                            .frame_when_inactive(false)
+                                            .min_size(egui::vec2(main_w, 0.0)),
+                                        )
+                                    },
+                                );
+                                header_row(ui, "Drives", None, None);
+                                row_with_trailing_button(
+                                    ui,
+                                    true,
+                                    "⏏",
+                                    "Safely eject drive",
+                                    |ui, main_w| {
+                                        ui.add(
+                                            egui::Button::new(
+                                                "💾  Samsung Portable SSD T7 Shield 2TB Backup Volume",
+                                            )
+                                            .truncate()
+                                            .frame_when_inactive(false)
+                                            .min_size(egui::vec2(main_w, 0.0)),
+                                        )
+                                    },
+                                );
+                                content_max_x = ui.min_rect().right();
+                            });
+                        scroll_inner_right = out.inner_rect.right();
+                    };
+                    if clip {
+                        theme::clip_to_width(ui, draw);
+                    } else {
+                        draw(ui);
+                    }
+                });
+            panel_rect = panel.response.rect;
+            egui::CentralPanel::default().show(ui, |_ui| {});
+        });
+        output.textures_delta.clear();
+        (panel_rect, content_max_x, scroll_inner_right)
+    }
+
+    fn base_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn drag_sidebar_to(ctx: &egui::Context, start_x: f32, target_x: f32) -> egui::Rect {
+        let y = 300.0;
+        let hover = |x: f32| {
+            let mut input = base_input();
+            input.events.push(egui::Event::PointerMoved(egui::pos2(x, y)));
+            input
+        };
+        let _ = run_sidebar_frame(ctx, hover(start_x), true);
+
+        let mut down = base_input();
+        down.events.push(egui::Event::PointerMoved(egui::pos2(start_x, y)));
+        down.events.push(egui::Event::PointerButton {
+            pos: egui::pos2(start_x, y),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = run_sidebar_frame(ctx, down, true);
+
+        for step in 1..=5 {
+            let x = start_x + (target_x - start_x) * (step as f32 / 5.0);
+            let mut move_in = base_input();
+            move_in.events.push(egui::Event::PointerMoved(egui::pos2(x, y)));
+            let _ = run_sidebar_frame(ctx, move_in, true);
+        }
+
+        let mut up = base_input();
+        up.events.push(egui::Event::PointerMoved(egui::pos2(target_x, y)));
+        up.events.push(egui::Event::PointerButton {
+            pos: egui::pos2(target_x, y),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let (rect, _, _) = run_sidebar_frame(ctx, up, true);
+        rect
+    }
+
+    #[test]
+    fn sidebar_rows_with_eject_buttons_do_not_ratchet_panel_wider() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, true, Accent::Blue, 1.0);
+
+        // Even without clip_to_width, rows with trailing eject buttons and long labels must
+        // stay within the panel's inner width instead of growing +8px/frame to 420px.
+        let mut last_rect = egui::Rect::NOTHING;
+        for _ in 0..25 {
+            let (rect, content_right, inner_right) = run_sidebar_frame(&ctx, base_input(), false);
+            assert!(
+                content_right <= inner_right + 1.0,
+                "sidebar content ({content_right}) overflowed scroll area inner right ({inner_right})"
+            );
+            last_rect = rect;
+        }
+        assert!(
+            (last_rect.width() - 210.0).abs() <= 1.0,
+            "sidebar ratcheted away from default width 210: got {}",
+            last_rect.width()
+        );
+    }
+
+    #[test]
+    fn sidebar_resize_stays_at_dragged_width_narrower_and_wider() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, true, Accent::Blue, 1.0);
+
+        let (initial, _, _) = run_sidebar_frame(&ctx, base_input(), true);
+        assert!((initial.width() - 210.0).abs() <= 1.0);
+
+        // Shrink the sidebar to 160px and confirm it stays there over many subsequent frames.
+        let _ = drag_sidebar_to(&ctx, initial.right(), 160.0);
+        let mut settled_narrow = egui::Rect::NOTHING;
+        for _ in 0..20 {
+            let (rect, content_right, inner_right) = run_sidebar_frame(&ctx, base_input(), true);
+            assert!(
+                content_right <= inner_right + 1.0,
+                "narrow sidebar content ({content_right}) overflowed inner right ({inner_right})"
+            );
+            settled_narrow = rect;
+        }
+        assert!(
+            (settled_narrow.width() - 160.0).abs() <= 2.0,
+            "sidebar failed to stay shrunk at 160px: got {}",
+            settled_narrow.width()
+        );
+
+        // Widen the sidebar to 290px and confirm it stays there too.
+        let _ = drag_sidebar_to(&ctx, settled_narrow.right(), 290.0);
+        let mut settled_wide = egui::Rect::NOTHING;
+        for _ in 0..20 {
+            let (rect, _, _) = run_sidebar_frame(&ctx, base_input(), true);
+            settled_wide = rect;
+        }
+        assert!(
+            (settled_wide.width() - 290.0).abs() <= 2.0,
+            "sidebar failed to stay widened at 290px: got {}",
+            settled_wide.width()
+        );
     }
 }

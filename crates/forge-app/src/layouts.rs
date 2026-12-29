@@ -212,10 +212,12 @@ pub fn sidebar_section(app: &mut ZxrawApp, ui: &mut egui::Ui) {
     }
     let mut chosen: Option<(usize, Action)> = None;
     if count == 0 {
-        ui.label(egui::RichText::new("No saved layouts yet").weak().small());
+        ui.add(egui::Label::new(egui::RichText::new("No saved layouts yet").weak().small()).wrap());
     }
     for (i, layout) in app.settings.layouts.iter().enumerate().take(SIDEBAR_LIMIT) {
-        let response = ui.selectable_label(false, format!("▦  {}", layout.name));
+        let response = ui
+            .add(egui::Button::selectable(false, format!("▦  {}", layout.name)).truncate())
+            .on_hover_text(&layout.name);
         if response.clicked() {
             chosen = Some((i, Action::Load));
         }

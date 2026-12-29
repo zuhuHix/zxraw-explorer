@@ -681,10 +681,13 @@ pub fn section(app: &mut ZxrawApp, ui: &mut Ui) {
     let list = entries(app);
     if list.is_empty() {
         #[cfg(not(target_os = "linux"))]
-        ui.label(
-            RichText::new("Add a NAS or shared folder with +")
-                .weak()
-                .small(),
+        ui.add(
+            egui::Label::new(
+                RichText::new("Add a NAS or shared folder with +")
+                    .weak()
+                    .small(),
+            )
+            .wrap(),
         );
     }
     let current = app.pane().path.clone();
@@ -695,23 +698,22 @@ pub fn section(app: &mut ZxrawApp, ui: &mut Ui) {
         let connecting = is_connecting(app, entry);
         let can_unmount = entry.drive.as_ref().is_some_and(|d| d.can_unmount);
         let (r, eject_clicked) = if can_unmount {
-            ui.horizontal(|ui| {
-                let main_w = (ui.available_width() - 28.0).max(40.0);
-                let r = row_width(
-                    ui,
-                    entry,
-                    &status,
-                    connecting,
-                    same_path(&current, &entry.path),
-                    main_w,
-                );
-                let eject = ui
-                    .add(theme::ghost_button("⏏"))
-                    .on_hover_text(format!("Unmount {}", entry.label))
-                    .clicked();
-                (r, eject)
-            })
-            .inner
+            crate::sidebar::row_with_trailing_button(
+                ui,
+                true,
+                "⏏",
+                &format!("Unmount {}", entry.label),
+                |ui, main_w| {
+                    row_width(
+                        ui,
+                        entry,
+                        &status,
+                        connecting,
+                        same_path(&current, &entry.path),
+                        main_w,
+                    )
+                },
+            )
         } else {
             (
                 row(ui, entry, &status, connecting, same_path(&current, &entry.path)),
@@ -774,6 +776,7 @@ pub fn section(app: &mut ZxrawApp, ui: &mut Ui) {
         let btn = egui::Button::new(
             RichText::new("🔌  Connect to Server…").color(theme::muted(ui)),
         )
+        .truncate()
         .frame_when_inactive(false)
         .min_size(egui::vec2(ui.available_width(), 0.0));
         if ui
@@ -850,11 +853,13 @@ fn row_width(
     };
     let button = if current {
         egui::Button::new(text)
+            .truncate()
             .selected(true)
             .fill(theme::palette(ui.ctx()).nav_selected)
             .stroke(egui::Stroke::NONE)
     } else {
         egui::Button::new(text)
+            .truncate()
             .selected(false)
             .frame_when_inactive(false)
     };
