@@ -68,6 +68,39 @@ pub enum UnmountOutcome {
     Ejected,
 }
 
+/// One process currently holding a drive mount open (working directory, open file, or mmap).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountBlocker {
+    pub pid: u32,
+    /// Executable / process name (e.g. `bash`, `vlc`, `antigravity`).
+    pub name: String,
+    /// Up to a few sample open paths or working directories inside the mount.
+    pub paths: Vec<String>,
+    /// True when this process is the current ZXraw Explorer process itself.
+    pub is_self: bool,
+}
+
+/// Outcome of asking blocking processes to close before retrying an unmount.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CloseBlockersReport {
+    /// PIDs that exited cleanly (or were already gone).
+    pub closed: Vec<u32>,
+    /// PIDs still alive after waiting.
+    pub still_running: Vec<u32>,
+    /// PIDs refused (e.g. self/init) or not owned by the current user (`EPERM`).
+    pub skipped: Vec<u32>,
+}
+
+/// Returns true when an unmount error message indicates the drive is busy / in use.
+pub fn is_unmount_busy_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("drive is in use")
+        || lower.contains("target is busy")
+        || lower.contains("device or resource busy")
+        || lower.contains("is busy")
+        || lower.contains("in use")
+}
+
 /// Mounts a present-but-unmounted removable block device (`/dev/sdb1`) or GVFS activation URI
 /// (`mtp://...`, `gphoto2://...`) on Linux and returns its mounted local path.
 #[cfg(target_os = "linux")]
@@ -96,7 +129,7 @@ pub fn unmount_drive(
     device: Option<&str>,
     eject: bool,
 ) -> crate::Result<UnmountOutcome> {
-    linux::unmount_drive(root, mount_uri, device, eject)
+    linux::unmount_drive(root, mount_uri, device, eject, false)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -107,6 +140,55 @@ pub fn unmount_drive(
     _eject: bool,
 ) -> crate::Result<UnmountOutcome> {
     Err(crate::WinError::Unsupported)
+}
+
+/// Unmounts (and optionally powers off) a drive or GVFS mount, with optional `force`
+/// (lazy/force unmount for busy mounts).
+#[cfg(target_os = "linux")]
+pub fn unmount_drive_with_options(
+    root: &std::path::Path,
+    mount_uri: Option<&str>,
+    device: Option<&str>,
+    eject: bool,
+    force: bool,
+) -> crate::Result<UnmountOutcome> {
+    linux::unmount_drive(root, mount_uri, device, eject, force)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn unmount_drive_with_options(
+    _root: &std::path::Path,
+    _mount_uri: Option<&str>,
+    _device: Option<&str>,
+    _eject: bool,
+    _force: bool,
+) -> crate::Result<UnmountOutcome> {
+    Err(crate::WinError::Unsupported)
+}
+
+/// Lists user-inspectable processes currently holding open files, working directories, or
+/// memory-mapped files under `root`.
+#[cfg(target_os = "linux")]
+pub fn find_mount_blockers(root: &std::path::Path) -> Vec<MountBlocker> {
+    linux::find_mount_blockers(root)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn find_mount_blockers(_root: &std::path::Path) -> Vec<MountBlocker> {
+    Vec::new()
+}
+
+/// Requests the given blocking processes to exit (`SIGTERM`, and optionally `SIGKILL` if
+/// `force_kill` is true and they ignore `SIGTERM`). Never signals init (`pid <= 1`) or the
+/// current process.
+#[cfg(target_os = "linux")]
+pub fn close_mount_blockers(pids: &[u32], force_kill: bool) -> CloseBlockersReport {
+    linux::close_mount_blockers(pids, force_kill)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn close_mount_blockers(_pids: &[u32], _force_kill: bool) -> CloseBlockersReport {
+    CloseBlockersReport::default()
 }
 
 /// Lists logical drives with their type, label, file system, serial and space.

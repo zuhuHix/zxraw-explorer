@@ -77,7 +77,15 @@ try {
     }
     Copy-Item -LiteralPath (Join-Path $repoRoot "docs") -Destination $stagePath -Recurse
 
-    Compress-Archive -Path (Join-Path $stagePath "*") -DestinationPath $zipPath -CompressionLevel Optimal
+    # Built-in Windows bsdtar (tar.exe) creates the zip ~5-10x faster than PowerShell's
+    # Compress-Archive; fall back to Compress-Archive if tar.exe is unavailable.
+    $tar = Get-Command tar.exe -ErrorAction SilentlyContinue
+    if ($tar) {
+        & $tar.Source -a -cf $zipPath -C $stagePath .
+        if ($LASTEXITCODE -ne 0) { throw "tar.exe failed with exit code $LASTEXITCODE" }
+    } else {
+        Compress-Archive -Path (Join-Path $stagePath "*") -DestinationPath $zipPath -CompressionLevel Fastest
+    }
 
     Write-Host "Release folder: $stagePath"
     Write-Host "Release archive: $zipPath"

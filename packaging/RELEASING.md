@@ -20,20 +20,19 @@ workflow makes a **draft** release. A person checks it and publishes it.
 
 3. **The Release workflow builds a draft.** The tag push starts it. It:
    * checks that the tag (`vx.y.z`) equals the `Cargo.toml` workspace version, and stops if not;
-   * **Windows** (`windows-latest`): runs the workspace tests that ci.yml's Windows job runs,
-     installs Inno Setup 6.7.4 if the image has no Inno Setup 6 (pinned, SHA-256 checked), then
-     `packaging/release.ps1 -Version x.y.z -SkipTests`, and checks that its version bump was a
-     no-op. Output: `ZXraw-Explorer-x.y.z-x64.zip`, `ZXraw-Explorer-x.y.z-Setup-x64.exe`,
-     `SHA256SUMS.txt`;
-   * **Linux** (`ubuntu-24.04`): `packaging/linux/build-linux.sh`. Output:
-     `ZXraw-Explorer-x.y.z-x86_64.AppImage`, `zxraw_x.y.z_amd64.deb`, `SHA256SUMS-linux.txt`;
+   * **Windows** (`windows-latest`): builds `ZXraw-Explorer-x.y.z-x64.zip`,
+     `ZXraw-Explorer-x.y.z-Setup-x64.exe`, and `SHA256SUMS.txt` in parallel with a dedicated
+     `windows-test` job (which runs the workspace tests that `ci.yml`'s Windows job runs). Both
+     use `Swatinem/rust-cache` so warm releases only recompile workspace crates.
+   * **Linux** (`ubuntu-24.04`): `packaging/linux/build-linux.sh` with `Swatinem/rust-cache` and
+     `mold`. Output: `ZXraw-Explorer-x.y.z-x86_64.AppImage`, `zxraw_x.y.z_amd64.deb`,
+     `SHA256SUMS-linux.txt`;
    * **Verify** (read-only): checks the version again and the six files against both checksum
      files, and that `SHA256SUMS.txt` lists the installer;
    * **Publish** (the only job with `contents: write`): creates the draft release `vx.y.z` with the
      six files (or replaces the files of an existing draft). It refuses to touch a release that is
-     already published, and never creates a tag.
-
-   Release builds start from a clean cache (no `rust-cache`), so they take longer than CI.
+     already published, and never creates a tag. (If a tag push finds the release is already
+     published — e.g. uploaded locally — the workflow skips cleanly.)
 4. **Check the draft and publish it.** Download the files from the draft, check them, write the
    user-facing notes, then:
 

@@ -2093,6 +2093,7 @@ pub fn modals(app: &mut ZxrawApp, ui: &mut Ui) {
     crate::archive_ui::password_modal(app, ui.ctx());
     crate::archive_extract::windows(app, ui.ctx());
     crate::sidebar::network::dialog(app, ui.ctx());
+    crate::sidebar::unmount_busy::dialog(app, ui.ctx());
     crate::sidebar::trash_ui::window(app, ui.ctx());
     crate::shell_actions::open_with_window(app, ui.ctx());
     crate::ops_ui::jobs_window(app, ui.ctx());

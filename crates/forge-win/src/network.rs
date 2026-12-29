@@ -761,6 +761,17 @@ pub(crate) mod linux {
         {
             return Some(PtyPrompt::UnsupportedInteractive);
         }
+        // `gio mount` prints an informational header line like
+        // `Enter password for share “data” on “server”:` or
+        // `Enter user and password for share “data” on “server”:` right before
+        // `User […]: ` / `Domain […]: ` / `Password: `. Never answer the header itself
+        // if a PTY read splits before the actual prompt line arrives.
+        if lower.starts_with("enter ")
+            && (lower.contains("password for ") || lower.contains("user and password for "))
+            && lower.ends_with(':')
+        {
+            return None;
+        }
         if (lower.contains("save password") || lower.contains("remember"))
             && (lower.ends_with('?') || lower.ends_with(':') || lower.ends_with(']'))
         {
@@ -1097,7 +1108,7 @@ pub(crate) mod linux {
         let mut child = Command::new("gio")
             .args(["mount", "--", url])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|source| {
@@ -1116,13 +1127,23 @@ pub(crate) mod linux {
                 }
             })?;
 
-        // Read stderr on its own thread: a full pipe would block gio.
-        let (tx, rx) = mpsc::channel();
+        // Read stdout and stderr on their own threads: a full pipe would block gio, and
+        // `gio mount` writes "Authentication Required / Enter password…" prompts to stdout
+        // (leaving stderr empty) when stdin is closed.
+        let (out_tx, out_rx) = mpsc::channel();
+        if let Some(mut stdout) = child.stdout.take() {
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                let _ = stdout.read_to_string(&mut text);
+                let _ = out_tx.send(text);
+            });
+        }
+        let (err_tx, err_rx) = mpsc::channel();
         if let Some(mut stderr) = child.stderr.take() {
             std::thread::spawn(move || {
                 let mut text = String::new();
                 let _ = stderr.read_to_string(&mut text);
-                let _ = tx.send(text);
+                let _ = err_tx.send(text);
             });
         }
 
@@ -1155,8 +1176,15 @@ pub(crate) mod linux {
             }
         };
         // A grandchild may keep the pipe open, so do not wait for it for long.
-        let stderr = rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
-        classify(status.success(), &stderr)
+        let stderr = err_rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+        let stdout = out_rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+        let combined = match (stderr.trim().is_empty(), stdout.trim().is_empty()) {
+            (false, false) => format!("{stderr}\n{stdout}"),
+            (false, true) => stderr,
+            (true, false) => stdout,
+            (true, true) => String::new(),
+        };
+        classify(status.success(), &combined)
     }
 
     /// Scans `gvfs_root` (e.g. `/run/user/1000/gvfs`) for an entry matching `uri` and appends
@@ -1461,6 +1489,26 @@ pub(crate) mod linux {
             assert_eq!(
                 classify_pty_prompt("User [zuhu]: "),
                 Some(PtyPrompt::User)
+            );
+            // Informational `gio mount` headers before the actual prompt must not be answered.
+            assert_eq!(
+                classify_pty_prompt(
+                    "Authentication Required\r\nEnter password for share “data” on “nas”:"
+                ),
+                None
+            );
+            assert_eq!(
+                classify_pty_prompt(
+                    "Authentication Required\r\nEnter user and password for share “data” on “nas”:"
+                ),
+                None
+            );
+            // Once the actual prompt follows the header, it classifies normally.
+            assert_eq!(
+                classify_pty_prompt(
+                    "Authentication Required\r\nEnter password for share “data” on “nas”:\r\nDomain [WORKGROUP]: "
+                ),
+                Some(PtyPrompt::Domain)
             );
             // Unhandled SSH host-key & passphrase prompts fail fast.
             assert_eq!(

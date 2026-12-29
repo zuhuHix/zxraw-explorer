@@ -5,6 +5,7 @@ pub mod network;
 mod pins;
 #[path = "trash_ui.rs"]
 pub mod trash_ui;
+pub mod unmount_busy;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -55,9 +56,16 @@ pub struct Drive {
 /// Result of an async drive mount or unmount/eject action.
 pub(crate) enum DriveOpResult {
     Unmounted {
-        root: PathBuf,
+        drive: Drive,
         label: String,
+        eject: bool,
+        blockers: Vec<forge_win::drives::MountBlocker>,
+        tried_graceful_close: bool,
         result: Result<forge_win::drives::UnmountOutcome, String>,
+    },
+    BlockersRefreshed {
+        root: PathBuf,
+        blockers: Vec<forge_win::drives::MountBlocker>,
     },
     Mounted {
         root: PathBuf,
@@ -78,6 +86,8 @@ pub struct SidebarState {
     pub trash: trash_ui::TrashState,
     /// Linux XDG "Open with…" picker modal.
     pub open_with: Option<crate::shell_actions::OpenWithDialog>,
+    /// Modal shown when unmounting/ejecting fails because the drive is in use.
+    pub unmount_busy: Option<unmount_busy::UnmountBusyDialog>,
     /// Wake the background drives poller immediately after a mount or unmount.
     drives_wake: Sender<()>,
     /// Results of async mount / unmount / eject actions.
@@ -281,6 +291,7 @@ impl SidebarState {
             network: network::NetworkState::new(repaint),
             trash,
             open_with: None,
+            unmount_busy: None,
             drives_wake,
             drive_ops_tx,
             drive_ops_rx,
@@ -298,18 +309,37 @@ impl SidebarState {
 /// is currently viewing a path inside `drive.root`, navigates it to the user's home folder
 /// first so ZXraw does not hold the mount open.
 pub(crate) fn start_unmount(app: &mut ZxrawApp, drive: Drive, eject: bool, ctx: &egui::Context) {
+    start_unmount_action(app, drive, eject, unmount_busy::UnmountAction::Normal, ctx);
+}
+
+/// Runs a drive unmount / blocker-close / blocker-refresh action on a background thread.
+pub(crate) fn start_unmount_action(
+    app: &mut ZxrawApp,
+    drive: Drive,
+    eject: bool,
+    action: unmount_busy::UnmountAction,
+    ctx: &egui::Context,
+) {
     if !app.sidebar.busy_drives.insert(drive.root.clone()) {
         return;
     }
-    let home = crate::platform::home_dir();
-    for tab in &mut app.tabs {
-        if tab.left.path.starts_with(&drive.root) {
-            tab.left.navigate(home.clone());
+    if !matches!(action, unmount_busy::UnmountAction::RefreshBlockers) {
+        let home = crate::platform::home_dir();
+        for tab in &mut app.tabs {
+            if tab.left.path.starts_with(&drive.root) {
+                tab.left.navigate(home.clone());
+            }
+            if let Some(right) = &mut tab.right
+                && right.path.starts_with(&drive.root)
+            {
+                right.navigate(home.clone());
+            }
         }
-        if let Some(right) = &mut tab.right
-            && right.path.starts_with(&drive.root)
+        // Release ZXraw's own working directory if it was launched from inside the drive.
+        if let Ok(cwd) = std::env::current_dir()
+            && cwd.starts_with(&drive.root)
         {
-            right.navigate(home.clone());
+            let _ = std::env::set_current_dir(&home);
         }
     }
     let label = if drive.label.is_empty() {
@@ -319,25 +349,11 @@ pub(crate) fn start_unmount(app: &mut ZxrawApp, drive: Drive, eject: bool, ctx: 
     };
     let tx = app.sidebar.drive_ops_tx.clone();
     let repaint = ctx.clone();
-    let op_root = drive.root.clone();
     let _ = std::thread::Builder::new()
         .name("drive-unmount".into())
         .spawn(move || {
-            let result = forge_win::drives::unmount_drive(
-                &drive.root,
-                drive.mount_uri.as_deref(),
-                drive.device.as_deref(),
-                eject,
-            )
-            .map_err(|e| match e {
-                forge_win::WinError::Api { message, .. } => message,
-                other => other.to_string(),
-            });
-            let _ = tx.send(DriveOpResult::Unmounted {
-                root: op_root,
-                label,
-                result,
-            });
+            let res = unmount_busy::run_unmount_action_bg(drive, label, eject, action);
+            let _ = tx.send(res);
             repaint.request_repaint();
         });
 }
@@ -386,22 +402,23 @@ fn poll_drive_ops(app: &mut ZxrawApp) {
     for res in results {
         match res {
             DriveOpResult::Unmounted {
-                root,
+                drive,
                 label,
+                eject,
+                blockers,
+                tried_graceful_close,
                 result,
-            } => {
-                app.sidebar.busy_drives.remove(&root);
-                match result {
-                    Ok(forge_win::drives::UnmountOutcome::Ejected) => {
-                        app.toast(format!("Safely ejected {label}"));
-                        app.sidebar.refresh_drives_now();
-                    }
-                    Ok(forge_win::drives::UnmountOutcome::Unmounted) => {
-                        app.toast(format!("Unmounted {label}"));
-                        app.sidebar.refresh_drives_now();
-                    }
-                    Err(e) => app.toast_err(format!("Could not unmount {label}: {e}")),
-                }
+            } => unmount_busy::handle_unmount_result(
+                app,
+                drive,
+                label,
+                eject,
+                blockers,
+                tried_graceful_close,
+                result,
+            ),
+            DriveOpResult::BlockersRefreshed { root, blockers } => {
+                unmount_busy::handle_blockers_refreshed(app, root, blockers);
             }
             DriveOpResult::Mounted {
                 root,

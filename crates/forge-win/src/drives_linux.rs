@@ -14,7 +14,9 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use super::{DriveInfo, DriveKind, QUERY_TIMEOUT, UnmountOutcome};
+use super::{
+    CloseBlockersReport, DriveInfo, DriveKind, MountBlocker, QUERY_TIMEOUT, UnmountOutcome,
+};
 use crate::files::fold_dev;
 use crate::{Result, WinError};
 
@@ -1319,11 +1321,26 @@ fn is_remote_or_device_uri(uri: &str) -> bool {
 
 /// Builds the exact argument-vector plan for unmounting / safely ejecting a mount.
 /// Pure and testable; never constructs shell strings.
+#[cfg(test)]
 pub(crate) fn build_unmount_plan(
     root: &Path,
     mount_uri: Option<&str>,
     device: Option<&str>,
     eject: bool,
+    gvfs_root: Option<&Path>,
+    power_off_device: Option<&str>,
+) -> std::result::Result<UnmountPlan, String> {
+    build_unmount_plan_with_options(root, mount_uri, device, eject, false, gvfs_root, power_off_device)
+}
+
+/// Builds the exact argument-vector plan for unmounting / safely ejecting a mount, with
+/// optional `force` (lazy/force unmount for busy drives).
+pub(crate) fn build_unmount_plan_with_options(
+    root: &Path,
+    mount_uri: Option<&str>,
+    device: Option<&str>,
+    eject: bool,
+    force: bool,
     gvfs_root: Option<&Path>,
     power_off_device: Option<&str>,
 ) -> std::result::Result<UnmountPlan, String> {
@@ -1336,15 +1353,25 @@ pub(crate) fn build_unmount_plan(
         .map(str::trim)
         .filter(|u| !u.is_empty() && is_remote_or_device_uri(u));
 
+    let gio_unmount_args = |flag: &str, target: String| -> Vec<String> {
+        let mut args = vec!["mount".into(), flag.into()];
+        if force {
+            args.push("-f".into());
+        }
+        args.push("--".into());
+        args.push(target);
+        args
+    };
+
     if in_gvfs || remote_uri.is_some() {
         let target = remote_uri.unwrap_or(&root_str).to_string();
         let primary = UnmountCommand {
             program: "gio".into(),
-            args: vec!["mount".into(), "-u".into(), "--".into(), target],
+            args: gio_unmount_args("-u", target),
         };
         let fallback = remote_uri.map(|_| UnmountCommand {
             program: "gio".into(),
-            args: vec!["mount".into(), "-u".into(), "--".into(), root_str],
+            args: gio_unmount_args("-u", root_str),
         });
         return Ok(UnmountPlan {
             primary,
@@ -1358,23 +1385,21 @@ pub(crate) fn build_unmount_plan(
         .filter(|d| d.starts_with("/dev/") && !d.chars().any(char::is_control));
 
     if let Some(dev) = block_dev {
+        let mut udisks_args = vec!["unmount".into()];
+        if force {
+            udisks_args.push("--force".into());
+        }
+        udisks_args.push("--no-user-interaction".into());
+        udisks_args.push("-b".into());
+        udisks_args.push(dev.to_string());
+
         let primary = UnmountCommand {
             program: "udisksctl".into(),
-            args: vec![
-                "unmount".into(),
-                "--no-user-interaction".into(),
-                "-b".into(),
-                dev.to_string(),
-            ],
+            args: udisks_args,
         };
         let fallback = Some(UnmountCommand {
             program: "gio".into(),
-            args: vec![
-                "mount".into(),
-                if eject { "-e" } else { "-u" }.into(),
-                "--".into(),
-                root_str,
-            ],
+            args: gio_unmount_args(if eject { "-e" } else { "-u" }, root_str),
         });
         let power_off = eject.then(|| UnmountCommand {
             program: "udisksctl".into(),
@@ -1395,12 +1420,7 @@ pub(crate) fn build_unmount_plan(
     Ok(UnmountPlan {
         primary: UnmountCommand {
             program: "gio".into(),
-            args: vec![
-                "mount".into(),
-                if eject { "-e" } else { "-u" }.into(),
-                "--".into(),
-                root_str,
-            ],
+            args: gio_unmount_args(if eject { "-e" } else { "-u" }, root_str),
         },
         fallback: None,
         power_off: None,
@@ -1590,11 +1610,13 @@ fn is_mount_still_present(root: &Path, gvfs_root: &Path) -> bool {
 }
 
 /// Safely unmounts (and optionally powers off) a drive or GVFS mount on Linux.
+/// When `force` is true, requests a lazy/force unmount (`udisksctl --force` / `gio mount -f`).
 pub(crate) fn unmount_drive(
     root: &Path,
     mount_uri: Option<&str>,
     device: Option<&str>,
     eject: bool,
+    force: bool,
 ) -> Result<UnmountOutcome> {
     // Refuse unmounting the mount holding $HOME.
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
@@ -1623,11 +1645,12 @@ pub(crate) fn unmount_drive(
         .map(|d| resolve_whole_disk_device(d, Path::new(SYS_CLASS_BLOCK)));
     let gvfs_root = gvfs_root_dir();
 
-    let plan = build_unmount_plan(
+    let plan = build_unmount_plan_with_options(
         root,
         mount_uri,
         resolved_device.as_deref(),
         eject,
+        force,
         Some(&gvfs_root),
         whole_disk.as_deref(),
     )
@@ -1712,6 +1735,249 @@ pub(crate) fn unmount_drive(
     }
 
     Ok(UnmountOutcome::Unmounted)
+}
+
+/// Lists user-inspectable processes currently holding `root` open via `cwd`, `root`, `fd/*`,
+/// or memory-mapped files in `/proc`.
+pub(crate) fn find_mount_blockers(root: &Path) -> Vec<MountBlocker> {
+    find_mount_blockers_in_proc(root, Path::new("/proc"), std::process::id())
+}
+
+fn match_under_mount<'a>(candidate: &'a str, roots: &[String]) -> Option<String> {
+    let trimmed = candidate.strip_suffix(" (deleted)").unwrap_or(candidate);
+    for r in roots {
+        if trimmed == r {
+            return Some(".".into());
+        }
+        if let Some(rest) = trimmed.strip_prefix(r.as_str())
+            && let Some(rel) = rest.strip_prefix('/')
+        {
+            return Some(if rel.is_empty() {
+                ".".into()
+            } else {
+                rel.to_string()
+            });
+        }
+    }
+    None
+}
+
+fn read_proc_name(pid_dir: &Path, pid: u32) -> String {
+    if let Ok(comm) = std::fs::read_to_string(pid_dir.join("comm")) {
+        let name = comm.trim();
+        if !name.is_empty() {
+            return name.to_string();
+        }
+    }
+    if let Ok(cmdline) = std::fs::read(pid_dir.join("cmdline"))
+        && let Some(first) = cmdline.split(|&b| b == 0).next()
+        && !first.is_empty()
+    {
+        let s = String::from_utf8_lossy(first);
+        if let Some(base) = Path::new(s.as_ref()).file_name().and_then(|n| n.to_str())
+            && !base.is_empty()
+        {
+            return base.to_string();
+        }
+    }
+    format!("PID {pid}")
+}
+
+/// Pure/testable `/proc` scanner for [`find_mount_blockers`].
+pub(crate) fn find_mount_blockers_in_proc(
+    root: &Path,
+    proc_dir: &Path,
+    self_pid: u32,
+) -> Vec<MountBlocker> {
+    const MAX_PATHS_PER_PROC: usize = 4;
+
+    if !root.is_absolute() || root == Path::new("/") {
+        return Vec::new();
+    }
+
+    let mut target_roots = Vec::new();
+    let raw = root.to_string_lossy().trim_end_matches('/').to_string();
+    if !raw.is_empty() {
+        target_roots.push(raw);
+    }
+    if let Ok(canon) = std::fs::canonicalize(root) {
+        let c = canon.to_string_lossy().trim_end_matches('/').to_string();
+        if !c.is_empty() && !target_roots.contains(&c) {
+            target_roots.push(c);
+        }
+    }
+    if target_roots.is_empty() {
+        return Vec::new();
+    }
+
+    let Ok(entries) = std::fs::read_dir(proc_dir) else {
+        return Vec::new();
+    };
+
+    let mut blockers = Vec::new();
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(pid) = fname.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let pid_dir = entry.path();
+        let mut found_paths: Vec<String> = Vec::new();
+        fn push_path(found_paths: &mut Vec<String>, label: String) {
+            if found_paths.len() < MAX_PATHS_PER_PROC && !found_paths.contains(&label) {
+                found_paths.push(label);
+            }
+        }
+
+        if let Ok(cwd) = std::fs::read_link(pid_dir.join("cwd")) {
+            let s = cwd.to_string_lossy();
+            if let Some(rel) = match_under_mount(&s, &target_roots) {
+                let label = if rel == "." {
+                    "working folder (root)".into()
+                } else {
+                    format!("working folder: {rel}")
+                };
+                push_path(&mut found_paths, label);
+            }
+        }
+        if let Ok(proot) = std::fs::read_link(pid_dir.join("root")) {
+            let s = proot.to_string_lossy();
+            if let Some(rel) = match_under_mount(&s, &target_roots) {
+                push_path(&mut found_paths, format!("chroot: {rel}"));
+            }
+        }
+        if let Ok(fds) = std::fs::read_dir(pid_dir.join("fd")) {
+            for fd in fds.flatten() {
+                if found_paths.len() >= MAX_PATHS_PER_PROC {
+                    break;
+                }
+                if let Ok(target) = std::fs::read_link(fd.path()) {
+                    let s = target.to_string_lossy();
+                    if let Some(rel) = match_under_mount(&s, &target_roots) {
+                        push_path(&mut found_paths, rel);
+                    }
+                }
+            }
+        }
+        if found_paths.len() < MAX_PATHS_PER_PROC
+            && let Ok(maps) = std::fs::read_to_string(pid_dir.join("maps"))
+        {
+            for line in maps.lines() {
+                if found_paths.len() >= MAX_PATHS_PER_PROC {
+                    break;
+                }
+                if let Some(idx) = line.find('/') {
+                    let path_part = line[idx..].trim();
+                    if let Some(rel) = match_under_mount(path_part, &target_roots) {
+                        push_path(&mut found_paths, rel);
+                    }
+                }
+            }
+        }
+
+        if !found_paths.is_empty() {
+            blockers.push(MountBlocker {
+                pid,
+                name: read_proc_name(&pid_dir, pid),
+                paths: found_paths,
+                is_self: pid == self_pid,
+            });
+        }
+    }
+
+    blockers.sort_by(|a, b| {
+        a.is_self
+            .cmp(&b.is_self)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    blockers
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: kill(pid, 0) checks process existence without delivering a signal.
+    let rc = unsafe { libc::kill(raw, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Sends `SIGTERM` to user-owned blocking PIDs, waits briefly for exit, and optionally
+/// escalates survivors to `SIGKILL` when `force_kill` is true.
+pub(crate) fn close_mount_blockers(pids: &[u32], force_kill: bool) -> CloseBlockersReport {
+    let self_pid = std::process::id();
+    let mut report = CloseBlockersReport::default();
+    let mut seen = HashSet::new();
+    let mut signaled: Vec<u32> = Vec::new();
+
+    for &pid in pids {
+        if !seen.insert(pid) {
+            continue;
+        }
+        if pid <= 1 || pid == self_pid {
+            report.skipped.push(pid);
+            continue;
+        }
+        let Ok(raw) = libc::pid_t::try_from(pid) else {
+            report.skipped.push(pid);
+            continue;
+        };
+        // SAFETY: validated positive pid != 1 and != self_pid.
+        let rc = unsafe { libc::kill(raw, libc::SIGTERM) };
+        if rc == 0 {
+            signaled.push(pid);
+        } else {
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::ESRCH) => report.closed.push(pid),
+                _ => report.skipped.push(pid),
+            }
+        }
+    }
+
+    fn wait_until_gone(pending: &mut Vec<u32>, closed: &mut Vec<u32>, max_wait: Duration) {
+        let deadline = Instant::now() + max_wait;
+        while !pending.is_empty() && Instant::now() < deadline {
+            pending.retain(|&pid| {
+                if pid_is_alive(pid) {
+                    true
+                } else {
+                    closed.push(pid);
+                    false
+                }
+            });
+            if !pending.is_empty() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    wait_until_gone(&mut signaled, &mut report.closed, Duration::from_millis(1500));
+
+    if force_kill && !signaled.is_empty() {
+        let mut kill_pending = Vec::new();
+        for pid in signaled.drain(..) {
+            if let Ok(raw) = libc::pid_t::try_from(pid) {
+                // SAFETY: already validated pid > 1 && pid != self_pid.
+                let rc = unsafe { libc::kill(raw, libc::SIGKILL) };
+                if rc == 0 {
+                    kill_pending.push(pid);
+                } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    report.closed.push(pid);
+                } else {
+                    report.still_running.push(pid);
+                }
+            }
+        }
+        wait_until_gone(&mut kill_pending, &mut report.closed, Duration::from_millis(500));
+        report.still_running.extend(kill_pending);
+    } else {
+        report.still_running.extend(signaled);
+    }
+
+    report
 }
 
 /// True if the volume that holds `path` is a removable device (see [`kind_of`]).
@@ -2319,5 +2585,100 @@ Volume(0): Pixel 8
             Some(PathBuf::from("/run/media/zuhu/dir."))
         );
         assert_eq!(parse_udisksctl_mount_output("Error mounting"), None);
+    }
+
+    #[test]
+    fn force_unmount_plan_adds_force_flags() {
+        let gvfs = Path::new("/run/user/1000/gvfs");
+        let usb = build_unmount_plan_with_options(
+            Path::new("/run/media/zuhu/CARD"),
+            None,
+            Some("/dev/sdb1"),
+            true,
+            true,
+            Some(gvfs),
+            Some("/dev/sdb"),
+        )
+        .unwrap();
+        assert_eq!(
+            usb.primary.args,
+            ["unmount", "--force", "--no-user-interaction", "-b", "/dev/sdb1"]
+        );
+        assert_eq!(
+            usb.fallback.as_ref().unwrap().args,
+            ["mount", "-e", "-f", "--", "/run/media/zuhu/CARD"]
+        );
+
+        let smb = build_unmount_plan_with_options(
+            Path::new("/run/user/1000/gvfs/smb-share:server=nas,share=data"),
+            Some("smb://nas/data"),
+            None,
+            false,
+            true,
+            Some(gvfs),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            smb.primary.args,
+            ["mount", "-u", "-f", "--", "smb://nas/data"]
+        );
+    }
+
+    #[test]
+    fn find_mount_blockers_scans_cwd_fds_and_maps_without_prefix_false_positives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proc_dir = tmp.path().join("proc");
+        let mount = tmp.path().join("mnt").join("MSI DATAMAG");
+        let sibling = tmp.path().join("mnt").join("MSI DATAMAG2");
+        std::fs::create_dir_all(mount.join("photos")).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+
+        // PID 101: cwd inside mount + open file inside mount.
+        let p101 = proc_dir.join("101");
+        std::fs::create_dir_all(p101.join("fd")).unwrap();
+        std::fs::write(p101.join("comm"), "antigravity\n").unwrap();
+        std::os::unix::fs::symlink(mount.join("photos"), p101.join("cwd")).unwrap();
+        std::os::unix::fs::symlink(mount.join("photos/a.raw"), p101.join("fd/3")).unwrap();
+
+        // PID 202: sibling mount with matching string prefix -> must NOT match.
+        let p202 = proc_dir.join("202");
+        std::fs::create_dir_all(p202.join("fd")).unwrap();
+        std::fs::write(p202.join("comm"), "other\n").unwrap();
+        std::os::unix::fs::symlink(&sibling, p202.join("cwd")).unwrap();
+
+        // PID 303 (self): memory-mapped file on mount.
+        let p303 = proc_dir.join("303");
+        std::fs::create_dir_all(&p303).unwrap();
+        std::fs::write(p303.join("comm"), "zxraw\n").unwrap();
+        std::fs::write(
+            p303.join("maps"),
+            format!(
+                "7f000000-7f001000 r--p 00000000 08:01 123 {}/clip.mp4 (deleted)\n",
+                mount.display()
+            ),
+        )
+        .unwrap();
+
+        let blockers = find_mount_blockers_in_proc(&mount, &proc_dir, 303);
+        assert_eq!(blockers.len(), 2, "{blockers:?}");
+        assert_eq!(blockers[0].pid, 101);
+        assert_eq!(blockers[0].name, "antigravity");
+        assert!(!blockers[0].is_self);
+        assert!(blockers[0].paths.contains(&"working folder: photos".to_string()));
+        assert!(blockers[0].paths.contains(&"photos/a.raw".to_string()));
+
+        assert_eq!(blockers[1].pid, 303);
+        assert!(blockers[1].is_self);
+        assert_eq!(blockers[1].paths, vec!["clip.mp4".to_string()]);
+    }
+
+    #[test]
+    fn close_mount_blockers_refuses_init_and_self_pids() {
+        let self_pid = std::process::id();
+        let report = close_mount_blockers(&[0, 1, self_pid], false);
+        assert_eq!(report.skipped, vec![0, 1, self_pid]);
+        assert!(report.closed.is_empty());
+        assert!(report.still_running.is_empty());
     }
 }

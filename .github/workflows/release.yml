@@ -47,6 +47,7 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       ref: ${{ steps.resolve.outputs.ref }}
       publish: ${{ steps.resolve.outputs.publish }}
+      skip: ${{ steps.resolve.outputs.skip }}
     steps:
       - name: Resolve tag, version and the commit to build
         id: resolve
@@ -56,6 +57,8 @@ jobs:
           INPUT_TAG: ${{ github.event.inputs.tag }}
           PUBLISH_INPUT: ${{ github.event.inputs.publish }}
           SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           if [[ "$EVENT" == push ]]; then
@@ -67,20 +70,32 @@ jobs:
           fi
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
             { echo "::error::tag must look like v1.2.3, got '$tag'"; exit 1; }
+          skip=false
+          if [[ "$EVENT" == push ]]; then
+            if is_draft="$(gh release view "$tag" --repo "$GH_REPO" --json isDraft --jq .isDraft 2>/dev/null)"; then
+              if [[ "$is_draft" != true ]]; then
+                echo "Release $tag is already published; skipping redundant CI release build."
+                skip=true
+              fi
+            fi
+          fi
           {
             echo "tag=$tag"
             echo "version=${tag#v}"
             echo "ref=$ref"
             echo "publish=$publish"
+            echo "skip=$skip"
           } >> "$GITHUB_OUTPUT"
-          echo "Tag $tag, version ${tag#v}, building $ref, publish=$publish"
+          echo "Tag $tag, version ${tag#v}, building $ref, publish=$publish, skip=$skip"
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: steps.resolve.outputs.skip != 'true'
         with:
           ref: ${{ steps.resolve.outputs.ref }}
           persist-credentials: false
 
       - name: Check that Cargo.toml has the tag's version
+        if: steps.resolve.outputs.skip != 'true'
         env:
           VERSION: ${{ steps.resolve.outputs.version }}
         run: |
@@ -89,15 +104,14 @@ jobs:
             { echo "::error::Cargo.toml has version $tree, the tag says $VERSION. Run packaging/bump-version.sh $VERSION and tag that commit."; exit 1; }
           echo "Cargo.toml version $tree matches"
 
-  windows:
-    name: Windows (zip, installer, SHA256SUMS.txt)
+  windows-test:
+    name: Windows (tests)
     needs: prepare
+    if: needs.prepare.outputs.skip != 'true'
     runs-on: windows-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
     permissions:
       contents: read
-    env:
-      VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -112,9 +126,68 @@ jobs:
           "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
           "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
 
+      - name: Exclude build folders from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
+          } catch {}
+
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-11-09
         with:
           toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: windows-ci-test
+
+      # Runs in parallel with the Windows release build instead of blocking it.
+      - name: Test (other crates)
+        shell: bash
+        run: >
+          cargo test --workspace --exclude forge-app --no-fail-fast --
+          --skip wic::tests::wic_encodes_and_decodes_available_heif_and_avif_fixtures
+
+      - name: Test (forge-app unit tests)
+        if: success() || failure()
+        run: cargo test -p forge-app --bins --no-fail-fast
+
+  windows:
+    name: Windows (zip, installer, SHA256SUMS.txt)
+    needs: prepare
+    if: needs.prepare.outputs.skip != 'true'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+          persist-credentials: false
+
+      - name: Use a long-named temp folder
+        shell: pwsh
+        run: |
+          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+
+      - name: Exclude build folders from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
+          } catch {}
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-11-09
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-windows
 
       # Inno Setup 6.7.4 from jrsoftware/issrc, checked against its SHA-256 before it runs, and
       # installed per user (%LOCALAPPDATA%\Programs\Inno Setup 6, where release.ps1 looks first).
@@ -144,21 +217,8 @@ jobs:
           }
           Write-Host "Using $found ($((Get-Item -LiteralPath $found).VersionInfo.ProductVersion))"
 
-      # The tests release.ps1 runs (cargo test --workspace), minus what the hosted runner cannot
-      # run, as in ci.yml's Windows job: forge-app's e2e target (needs a desktop) and the HEIF/AVIF
-      # WIC test (the image has no HEIF/AV1 codecs). release.ps1 then runs with -SkipTests.
-      - name: Test (other crates)
-        shell: bash
-        run: >
-          cargo test --workspace --exclude forge-app --no-fail-fast --
-          --skip wic::tests::wic_encodes_and_decodes_available_heif_and_avif_fixtures
-
-      - name: Test (forge-app unit tests)
-        if: success() || failure()
-        run: cargo test -p forge-app --bins --no-fail-fast
-
       # The bump in release.ps1 is a no-op here, since the tag already carries the version; the
-      # next step checks that.
+      # next step checks that. Tests run concurrently in windows-test.
       - name: Build zip, installer and SHA256SUMS.txt (release.ps1)
         shell: powershell
         run: |
@@ -187,8 +247,9 @@ jobs:
   linux:
     name: Linux (AppImage, .deb, SHA256SUMS-linux.txt)
     needs: prepare
+    if: needs.prepare.outputs.skip != 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -201,7 +262,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config \
+            build-essential pkg-config mold \
             libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
             libxrandr-dev libxi-dev libgl1-mesa-dev
 
@@ -209,7 +270,13 @@ jobs:
         with:
           toolchain: stable
 
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-linux
+
       - name: Build AppImage and .deb
+        env:
+          RUSTFLAGS: -C link-arg=-fuse-ld=mold
         run: bash packaging/linux/build-linux.sh
 
       - name: Upload Linux files
@@ -225,7 +292,8 @@ jobs:
 
   verify:
     name: Verify release files
-    needs: [prepare, windows, linux]
+    needs: [prepare, windows, windows-test, linux]
+    if: needs.prepare.outputs.skip != 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -294,7 +362,7 @@ jobs:
   publish:
     name: Draft GitHub release
     needs: [prepare, verify]
-    if: needs.prepare.outputs.publish == 'true'
+    if: needs.prepare.outputs.publish == 'true' && needs.prepare.outputs.skip != 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
