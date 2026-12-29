@@ -411,7 +411,7 @@ mod tests {
         entry.online_only = false;
         assert!(wants_thumbnail(&entry));
 
-        for ext in ["pdf", "html", "svg", "xlsx", "docx", "apk", "epub"] {
+        for ext in ["pdf", "html", "svg", "xlsx", "docx", "apk", "epub", "dwg"] {
             entry.ext = ext.into();
             entry.online_only = true;
             assert!(!wants_thumbnail(&entry), "online-only {ext} must not fetch");

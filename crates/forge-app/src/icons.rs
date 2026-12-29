@@ -320,11 +320,26 @@ pub fn paint(painter: &egui::Painter, center: Pos2, size: f32, icon: Icon, color
             painter.line_segment([pt(0.06, 0.22), pt(0.44, 0.22)], st);
         }
         Icon::Settings => {
-            for (y, knob_x) in [(-0.46, -0.22), (0.0, 0.26), (0.46, -0.06)] {
-                painter.line_segment([pt(-0.68, y), pt(knob_x - 0.18, y)], st);
-                painter.line_segment([pt(knob_x + 0.18, y), pt(0.68, y)], st);
-                painter.circle_stroke(pt(knob_x, y), s * 0.18, st);
+            // Crisp 6-tooth gear/cog outline with a clean center hub.
+            let r_in = s * 0.50;
+            let r_out = s * 0.74;
+            let r_hole = s * 0.23;
+            let mut pts = Vec::with_capacity(30);
+            for i in 0..6 {
+                let base = -PI / 2.0 + i as f32 * (PI / 3.0);
+                for (da, r) in [
+                    (-0.28_f32, r_in),
+                    (-0.15, r_out),
+                    (0.15, r_out),
+                    (0.28, r_in),
+                    (PI / 6.0, r_in),
+                ] {
+                    let a = base + da;
+                    pts.push(pos2(center.x + a.cos() * r, center.y + a.sin() * r));
+                }
             }
+            painter.add(egui::Shape::closed_line(pts, st));
+            painter.circle_stroke(center, r_hole, st);
         }
         Icon::Pin | Icon::Bookmark => {
             painter.add(egui::Shape::closed_line(

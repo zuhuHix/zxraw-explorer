@@ -2888,6 +2888,184 @@ pub fn render_apk_thumbnail(path: &Path, size: u32, limits: &DecodeLimits) -> Re
     Err(MediaError::Missing("APK launcher icon"))
 }
 
+// ---------------------------------------------------------------------------
+// AutoCAD DWG embedded thumbnail extractor (PNG / BMP DIB in AcDb:Preview)
+// ---------------------------------------------------------------------------
+
+const DWG_PREVIEW_SENTINEL: [u8; 16] = [
+    0x1F, 0x25, 0x6D, 0x07, 0xD4, 0x36, 0x28, 0x28, 0x9D, 0x57, 0xCA, 0x3F, 0x9D, 0x44, 0x10, 0x2B,
+];
+const MAX_DWG_PREVIEW_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DWG_SENTINEL_SCAN: u64 = 4 * 1024 * 1024;
+
+/// Extracts the embedded preview image (PNG or BMP DIB) from an AutoCAD `.dwg` file.
+pub fn render_dwg_thumbnail(path: &Path, size: u32, limits: &DecodeLimits) -> Result<RgbaImage> {
+    if !forge_core::cloud::background_read_allowed(path) {
+        return Err(MediaError::OnlineOnly);
+    }
+    let mut file = File::open(path).map_err(|e| MediaError::io(path, e))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| MediaError::io(path, e))?
+        .len();
+    if file_len < 64 {
+        return Err(MediaError::corrupt("DWG file too short"));
+    }
+
+    let mut header = [0u8; 64];
+    file.read_exact(&mut header)
+        .map_err(|e| MediaError::io(path, e))?;
+    if !header.starts_with(b"AC10") {
+        return Err(MediaError::corrupt("not an AutoCAD DWG file"));
+    }
+
+    // Standard header pointers to the AcDb:Preview sentinel:
+    // - R13/R14/2000 (AC1012..AC1015): u32 LE at offset 13
+    // - 2004+ (AC1018..AC1032): u32 LE at offset 0x20 (32)
+    let mut candidate_offsets = Vec::with_capacity(2);
+    let off_r2000 = u32::from_le_bytes([header[13], header[14], header[15], header[16]]) as u64;
+    let off_r2004 = u32::from_le_bytes([header[32], header[33], header[34], header[35]]) as u64;
+    if &header[..6] <= b"AC1015".as_slice() {
+        if off_r2000 >= 64 && off_r2000 < file_len {
+            candidate_offsets.push(off_r2000);
+        }
+        if off_r2004 >= 64 && off_r2004 < file_len && off_r2004 != off_r2000 {
+            candidate_offsets.push(off_r2004);
+        }
+    } else {
+        if off_r2004 >= 64 && off_r2004 < file_len {
+            candidate_offsets.push(off_r2004);
+        }
+        if off_r2000 >= 64 && off_r2000 < file_len && off_r2000 != off_r2004 {
+            candidate_offsets.push(off_r2000);
+        }
+    }
+
+    let mut sentinel_pos = None;
+    for off in candidate_offsets {
+        let mut probe = [0u8; 16];
+        if file.seek(SeekFrom::Start(off)).is_ok()
+            && file.read_exact(&mut probe).is_ok()
+            && probe == DWG_PREVIEW_SENTINEL
+        {
+            sentinel_pos = Some(off);
+            break;
+        }
+    }
+
+    // Fallback: bounded scan of the first 4 MiB for the 16-byte AcDb:Preview sentinel.
+    if sentinel_pos.is_none() && file.seek(SeekFrom::Start(0)).is_ok() {
+        let scan_len = file_len.min(MAX_DWG_SENTINEL_SCAN) as usize;
+        let mut buf = Vec::with_capacity(scan_len);
+        if (&mut file).take(scan_len as u64).read_to_end(&mut buf).is_ok()
+            && let Some(idx) = buf
+                .windows(DWG_PREVIEW_SENTINEL.len())
+                .position(|w| w == DWG_PREVIEW_SENTINEL)
+        {
+            sentinel_pos = Some(idx as u64);
+        }
+    }
+
+    let sentinel_pos = sentinel_pos.ok_or(MediaError::Missing("DWG embedded preview"))?;
+    let dir_start = sentinel_pos
+        .checked_add(DWG_PREVIEW_SENTINEL.len() as u64)
+        .ok_or(MediaError::corrupt("DWG preview offset overflow"))?;
+    file.seek(SeekFrom::Start(dir_start))
+        .map_err(|e| MediaError::io(path, e))?;
+
+    let mut meta = [0u8; 5];
+    file.read_exact(&mut meta)
+        .map_err(|e| MediaError::io(path, e))?;
+    let count = (meta[4] as usize).min(16);
+    if count == 0 {
+        return Err(MediaError::Missing("DWG embedded preview"));
+    }
+
+    // Each directory entry is 9 bytes: code (u8), start offset (u32 LE), size (u32 LE).
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut rec = [0u8; 9];
+        if file.read_exact(&mut rec).is_err() {
+            break;
+        }
+        let code = rec[0];
+        let start = u32::from_le_bytes([rec[1], rec[2], rec[3], rec[4]]) as u64;
+        let len = u32::from_le_bytes([rec[5], rec[6], rec[7], rec[8]]) as usize;
+        if (code == 6 || code == 2) && len > 0 && len <= MAX_DWG_PREVIEW_BYTES {
+            entries.push((code, start, len));
+        }
+    }
+
+    // Prefer PNG (code 6) over BMP DIB (code 2).
+    entries.sort_by_key(|&(code, _, _)| if code == 6 { 0 } else { 1 });
+
+    for (code, start, len) in entries {
+        if start.saturating_add(len as u64) > file_len {
+            continue;
+        }
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            continue;
+        }
+        let mut data = vec![0u8; len];
+        if file.read_exact(&mut data).is_err() {
+            continue;
+        }
+        let decoded = match code {
+            6 => decode_image_bytes(&data, Some(image::ImageFormat::Png), size, limits),
+            2 => {
+                if let Some(bmp) = wrap_dib_as_bmp(&data) {
+                    decode_image_bytes(&bmp, Some(image::ImageFormat::Bmp), size, limits)
+                } else {
+                    continue;
+                }
+            }
+            _ => continue,
+        };
+        if let Ok(img) = decoded {
+            return Ok(img);
+        }
+    }
+
+    Err(MediaError::Missing("DWG embedded preview"))
+}
+
+/// Prepends a 14-byte `BITMAPFILEHEADER` to a raw Windows DIB (`BITMAPINFOHEADER` + pixels)
+/// so standard BMP decoders can decode DWG code-2 previews.
+fn wrap_dib_as_bmp(dib: &[u8]) -> Option<Vec<u8>> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let bi_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]);
+    if bi_size < 40 || bi_size as usize > dib.len() {
+        return None;
+    }
+    let bit_count = u16::from_le_bytes([dib[14], dib[15]]);
+    let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
+    let clr_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]);
+    let palette_entries: u32 = if clr_used > 0 {
+        clr_used
+    } else if bit_count <= 8 {
+        1u32.checked_shl(bit_count as u32)?
+    } else {
+        0
+    };
+    let mask_bytes: u32 = if bi_size == 40 && compression == 3 { 12 } else { 0 };
+    let palette_bytes = palette_entries.checked_mul(4)?;
+    let off_bits = 14u32
+        .checked_add(bi_size)?
+        .checked_add(mask_bytes)?
+        .checked_add(palette_bytes)?;
+    let total_size = 14u32.checked_add(u32::try_from(dib.len()).ok()?)?;
+
+    let mut out = Vec::with_capacity(total_size as usize);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&total_size.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&off_bits.to_le_bytes());
+    out.extend_from_slice(dib);
+    Some(out)
+}
+
 fn local_xml_name(raw: &[u8]) -> String {
     let s = String::from_utf8_lossy(raw);
     let local = s.rsplit_once(':').map(|(_, l)| l).unwrap_or(&s);
@@ -2956,5 +3134,63 @@ mod tests {
         let mut archive = zip::ZipArchive::new(buf).unwrap();
         let rows = parse_xlsx_top_rows(&mut archive);
         assert_eq!(rows, vec![vec!["ok".to_string()]]);
+    }
+
+    #[test]
+    fn dwg_extracts_embedded_png_and_bmp_dib_previews() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Build a tiny 4x4 red PNG and a tiny 4x4 green BMP (then strip its 14-byte file header to get a DIB).
+        let red_img = RgbaImage::from_pixel(4, 4, image::Rgba([220, 40, 40, 255]));
+        let mut png_bytes = Vec::new();
+        DynamicImage::ImageRgba8(red_img)
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+
+        let green_img = RgbaImage::from_pixel(4, 4, image::Rgba([40, 200, 60, 255]));
+        let mut bmp_bytes = Vec::new();
+        DynamicImage::ImageRgba8(green_img)
+            .write_to(&mut Cursor::new(&mut bmp_bytes), image::ImageFormat::Bmp)
+            .unwrap();
+        let dib_bytes = &bmp_bytes[14..];
+
+        // Case 1: AC1032 (2018+) DWG with PNG preview (code 6) pointed to by header[0x20..0x24].
+        let sentinel_off: u32 = 128;
+        let payload_off: u32 = sentinel_off + 16 + 5 + 9;
+        let mut dwg_png = vec![0u8; payload_off as usize];
+        dwg_png[..6].copy_from_slice(b"AC1032");
+        dwg_png[32..36].copy_from_slice(&sentinel_off.to_le_bytes());
+        let p = sentinel_off as usize;
+        dwg_png[p..p + 16].copy_from_slice(&DWG_PREVIEW_SENTINEL);
+        dwg_png[p + 16..p + 20].copy_from_slice(&(5u32 + 9 + png_bytes.len() as u32).to_le_bytes());
+        dwg_png[p + 20] = 1; // 1 image entry
+        dwg_png[p + 21] = 6; // PNG
+        dwg_png[p + 22..p + 26].copy_from_slice(&payload_off.to_le_bytes());
+        dwg_png[p + 26..p + 30].copy_from_slice(&(png_bytes.len() as u32).to_le_bytes());
+        dwg_png.extend_from_slice(&png_bytes);
+
+        let png_path = dir.path().join("plan_png.dwg");
+        std::fs::write(&png_path, &dwg_png).unwrap();
+        let out_png = render_dwg_thumbnail(&png_path, 128, &DecodeLimits::default()).unwrap();
+        assert_eq!(out_png.dimensions(), (4, 4));
+        assert!(out_png.get_pixel(2, 2).0[0] > 200);
+
+        // Case 2: AC1015 (2000) DWG with BMP DIB preview (code 2) pointed to by header[13..17].
+        let mut dwg_bmp = vec![0u8; payload_off as usize];
+        dwg_bmp[..6].copy_from_slice(b"AC1015");
+        dwg_bmp[13..17].copy_from_slice(&sentinel_off.to_le_bytes());
+        dwg_bmp[p..p + 16].copy_from_slice(&DWG_PREVIEW_SENTINEL);
+        dwg_bmp[p + 16..p + 20].copy_from_slice(&(5u32 + 9 + dib_bytes.len() as u32).to_le_bytes());
+        dwg_bmp[p + 20] = 1;
+        dwg_bmp[p + 21] = 2; // BMP DIB
+        dwg_bmp[p + 22..p + 26].copy_from_slice(&payload_off.to_le_bytes());
+        dwg_bmp[p + 26..p + 30].copy_from_slice(&(dib_bytes.len() as u32).to_le_bytes());
+        dwg_bmp.extend_from_slice(dib_bytes);
+
+        let bmp_path = dir.path().join("plan_bmp.dwg");
+        std::fs::write(&bmp_path, &dwg_bmp).unwrap();
+        let out_bmp = render_dwg_thumbnail(&bmp_path, 128, &DecodeLimits::default()).unwrap();
+        assert_eq!(out_bmp.dimensions(), (4, 4));
+        assert!(out_bmp.get_pixel(2, 2).0[1] > 180);
     }
 }

@@ -114,10 +114,10 @@ pub const DOCUMENT_EXTS: &[&str] = &[
     "pdf", "txt", "md", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "rtf", "odt", "json",
 ];
 /// Non-photo visual files that have dedicated thumbnail renderers (documents, web pages,
-/// vector graphics, icon/PSD containers, e-books, and Android packages).
+/// vector graphics, icon/PSD containers, e-books, Android packages, and CAD drawings).
 pub const VISUAL_PREVIEW_EXTS: &[&str] = &[
     "pdf", "html", "htm", "svg", "ico", "docx", "xlsx", "pptx", "odt", "ods", "odp", "epub",
-    "apk", "psd",
+    "apk", "psd", "dwg",
 ];
 
 /// True when `ext` (lowercased, without leading dot) is handled by the dedicated visual
@@ -139,6 +139,7 @@ pub fn is_visual_preview_ext(ext: &str) -> bool {
             | "epub"
             | "apk"
             | "psd"
+            | "dwg"
     )
 }
 

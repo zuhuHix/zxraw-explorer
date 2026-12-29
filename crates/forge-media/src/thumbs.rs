@@ -1150,6 +1150,7 @@ pub fn generate_thumbnail(
             }
             "epub" => doc_preview::render_epub_thumbnail(path, size, limits)?,
             "apk" => doc_preview::render_apk_thumbnail(path, size, limits)?,
+            "dwg" => doc_preview::render_dwg_thumbnail(path, size, limits)?,
             _ => unreachable!("is_visual_preview_ext matched unhandled ext: {ext}"),
         };
         check()?;
