@@ -79,6 +79,8 @@ for n in 16 24 32 48 64 128 256; do
 done
 desktop_src="$here/zxraw.desktop"
 [[ -f "$desktop_src" ]] || die "missing $desktop_src"
+portal_src="$here/zxraw.portal"
+[[ -f "$portal_src" ]] || die "missing $portal_src"
 copyright_src="$here/copyright"
 [[ -f "$copyright_src" ]] || die "missing $copyright_src"
 third_party_src="$here/THIRD_PARTY-linux.md"
@@ -322,7 +324,8 @@ build_deb() {
     local root="$work/deb"
     local maintainer installed_kib
     mkdir -p "$root/DEBIAN" "$root/usr/bin" "$root/usr/share/applications" \
-        "$root/usr/share/doc/zxraw" "$root/usr/lib/zxraw" "$root/usr/share/polkit-1/actions"
+        "$root/usr/share/doc/zxraw" "$root/usr/lib/zxraw" "$root/usr/share/polkit-1/actions" \
+        "$root/usr/share/xdg-desktop-portal/portals"
     install -m755 "$staged_binary" "$root/usr/bin/zxraw"
     install -m755 "$staged_cli" "$root/usr/bin/zxraw-cli"
     # "Update now" runs it through pkexec; it checks the downloaded .deb again as root.
@@ -330,6 +333,7 @@ build_deb() {
     install -m644 "$here/io.github.zuhuhix.zxraw.update.policy" \
         "$root/usr/share/polkit-1/actions/io.github.zuhuhix.zxraw.update.policy"
     install -m644 "$desktop_src" "$root/usr/share/applications/zxraw.desktop"
+    install -m644 "$portal_src" "$root/usr/share/xdg-desktop-portal/portals/zxraw.portal"
     install_icons "$root/usr/share"
     install_docs "$root/usr/share/doc/zxraw" deb
 

@@ -42,6 +42,7 @@ mod file_types;
 pub mod files;
 pub mod http;
 mod integration;
+pub mod linux_portal;
 pub mod network;
 pub mod process;
 pub mod recycle;
