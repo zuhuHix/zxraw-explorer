@@ -422,7 +422,7 @@ mod linux_impl {
             };
         }
 
-        let exe = match std::env::current_exe() {
+        let exe = match resolve_self_exe() {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!("could not locate current exe for chooser: {e}");
@@ -643,6 +643,29 @@ mod linux_impl {
         out
     }
 
+    /// Resolves the ZXraw executable to spawn even if the running daemon binary was replaced
+    /// atomically in place (`/proc/self/exe` ending with `" (deleted)"`).
+    fn resolve_self_exe() -> std::io::Result<PathBuf> {
+        let exe = std::env::current_exe()?;
+        if exe.is_file() {
+            return Ok(exe);
+        }
+        if let Some(raw) = exe.to_str()
+            && let Some(stripped) = raw.strip_suffix(" (deleted)")
+        {
+            let candidate = PathBuf::from(stripped);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+        if let forge_win::xdg_apps::Launcher::Path(p) = forge_win::xdg_apps::launcher()
+            && p.is_file()
+        {
+            return Ok(p);
+        }
+        Ok(exe)
+    }
+
     /// Hands paths off to a running ZXraw Explorer window or launches ZXraw with them.
     fn open_in_zxraw(paths: &[PathBuf]) {
         if paths.is_empty() {
@@ -650,7 +673,7 @@ mod linux_impl {
         }
         // Spawn `zxraw <paths...>`; ZXraw's own single-instance logic forwards cleanly to
         // any running window (or starts a new one if none is running).
-        let exe = match std::env::current_exe() {
+        let exe = match resolve_self_exe() {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!("FileManager1: could not locate zxraw executable: {e}");

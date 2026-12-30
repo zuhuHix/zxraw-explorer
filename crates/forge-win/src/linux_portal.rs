@@ -25,6 +25,8 @@ const SYSTEMD_UNIT_NAME: &str = "zxraw-portal.service";
 const PORTAL_DROPIN_NAME: &str = "10-zxraw-portal.conf";
 const ENV_D_FILE_NAME: &str = "60-zxraw-portal.conf";
 const GENERATED_MARKER: &str = "# X-ZXraw-Generated=true";
+const XPROFILE_BEGIN: &str = "# BEGIN ZXraw Explorer portal (managed by ZXraw Explorer)";
+const XPROFILE_END: &str = "# END ZXraw Explorer portal";
 const BACKUP_HEADER: &str = "# ZXraw Explorer: linux portal backup, version 1";
 
 /// Current state of ZXraw's Linux portal and `FileManager1` registrations.
@@ -88,6 +90,18 @@ pub fn env_d_path(dirs: &XdgDirs) -> PathBuf {
         .join(ENV_D_FILE_NAME)
 }
 
+/// User `~/.xprofile` path when `dirs.config_home` is a standard `<home>/.config` directory.
+/// LightDM/X11 sessions (such as Cinnamon, XFCE, and MATE) source `~/.xprofile` rather than
+/// `environment.d`, so writing a reversible managed block here ensures `GTK_USE_PORTAL=1`
+/// applies to GUI apps started from the desktop menu after login.
+pub fn xprofile_path(dirs: &XdgDirs) -> Option<PathBuf> {
+    if dirs.config_home.file_name() == Some(std::ffi::OsStr::new(".config")) {
+        dirs.config_home.parent().map(|home| home.join(".xprofile"))
+    } else {
+        None
+    }
+}
+
 /// Checks whether a system-installed `zxraw.portal` exists under `dirs.data_dirs`.
 pub fn system_portal_installed(dirs: &XdgDirs) -> bool {
     dirs.data_dirs
@@ -115,11 +129,16 @@ pub fn status(dirs: &XdgDirs, launcher: &Path) -> PortalStatus {
             .and_then(|t| KeyFile::parse(&t).get("D-BUS Service", "Exec"))
             .is_some_and(|exec| exec.trim() == expected_portal_exec);
 
+    let primary_conf = primary_portals_conf_path(dirs);
+    let primary_conf_name = primary_conf
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("portals.conf");
     let portal_discoverable = sys_portal
         || (user_portals_dir(dirs).join("zxraw.portal").is_file()
+            && user_portals_dir(dirs).join(primary_conf_name).is_file()
             && portal_dropin_path(dirs).is_file());
 
-    let primary_conf = primary_portals_conf_path(dirs);
     let conf_routes_zxraw = fs::read_to_string(&primary_conf)
         .ok()
         .and_then(|t| KeyFile::parse(&t).get("preferred", FILE_CHOOSER_IFACE))
@@ -341,6 +360,7 @@ struct PortalBackup {
     portals_confs: Vec<PortalsConfRecord>,
     portal_symlinks: Vec<PathBuf>,
     set_gtk_env: bool,
+    xprofile: Option<(PathBuf, bool)>,
 }
 
 #[derive(Debug, Clone)]
@@ -399,6 +419,14 @@ impl PortalBackup {
                 ["set_gtk_env", "1"] => {
                     backup.set_gtk_env = true;
                 }
+                ["xprofile", path, existed] => {
+                    let file_existed = match *existed {
+                        "1" => true,
+                        "0" => false,
+                        _ => continue,
+                    };
+                    backup.xprofile = Some((PathBuf::from(path), file_existed));
+                }
                 _ => {}
             }
         }
@@ -406,7 +434,11 @@ impl PortalBackup {
     }
 
     fn save(&self, record_path: &Path) -> Result<()> {
-        if self.portals_confs.is_empty() && self.portal_symlinks.is_empty() && !self.set_gtk_env {
+        if self.portals_confs.is_empty()
+            && self.portal_symlinks.is_empty()
+            && !self.set_gtk_env
+            && self.xprofile.is_none()
+        {
             return match fs::remove_file(record_path) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -434,6 +466,10 @@ impl PortalBackup {
         }
         if self.set_gtk_env {
             out.push_str("set_gtk_env\t1\n");
+        }
+        if let Some((path, existed)) = &self.xprofile {
+            let flag = if *existed { "1" } else { "0" };
+            out.push_str(&format!("xprofile\t{}\t{flag}\n", path.display()));
         }
         write_atomic(record_path, out.as_bytes())
     }
@@ -533,16 +569,147 @@ pub fn enable_file_chooser_portal_files(
         // Save backup before writing portals.conf so a crash mid-edit stays reversible.
         backup.save(record_path)?;
         write_atomic(&conf_path, keys.render().as_bytes())?;
+
+        // When XDG_DESKTOP_PORTAL_DIR is set (rootless install without system zxraw.portal),
+        // xdg-desktop-portal looks for <desktop>-portals.conf and portals.conf ONLY inside
+        // XDG_DESKTOP_PORTAL_DIR rather than $XDG_CONFIG_HOME/xdg-desktop-portal/. Symlink
+        // each managed config file into user_portals_dir so portals.conf stays the single
+        // source of truth and xdg-desktop-portal routes FileChooser to zxraw.
+        if !system_portal_installed(dirs) {
+            let link_path = user_portals_dir(dirs).join(&file_name);
+            symlink_portal_conf(&conf_path, &link_path, &mut backup)?;
+        }
     }
 
-    // 4. Write environment.d drop-in for GTK_USE_PORTAL=1.
+    // 4. Write environment.d drop-in for GTK_USE_PORTAL=1 (Wayland / systemd sessions) and
+    // a reversible managed block in ~/.xprofile (LightDM / X11 sessions like Cinnamon).
     let env_file = env_d_path(dirs);
     if !env_file.exists() || is_generated(&env_file) {
         write_atomic(&env_file, render_env_d().as_bytes())?;
         backup.set_gtk_env = true;
     }
+    if let Some(xprofile) = xprofile_path(dirs) {
+        let existed = xprofile.is_file();
+        if backup.xprofile.is_none() {
+            backup.xprofile = Some((xprofile.clone(), existed));
+            backup.save(record_path)?;
+        }
+        ensure_xprofile_block(&xprofile)?;
+    }
 
     backup.save(record_path)?;
+    Ok(())
+}
+
+fn ensure_xprofile_block(path: &Path) -> Result<()> {
+    let existing = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(source) => {
+            return Err(WinError::Io {
+                op: "read .xprofile",
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if existing.lines().any(|l| l.trim() == XPROFILE_BEGIN) {
+        return Ok(());
+    }
+    let mut out = existing;
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if !out.is_empty() && !out.ends_with("\n\n") {
+        out.push('\n');
+    }
+    out.push_str(XPROFILE_BEGIN);
+    out.push('\n');
+    out.push_str("export GTK_USE_PORTAL=1\n");
+    out.push_str(XPROFILE_END);
+    out.push('\n');
+    write_atomic(path, out.as_bytes())
+}
+
+fn remove_xprofile_block(path: &Path, file_existed: bool) -> Result<()> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    let text = fs::read_to_string(path).map_err(|source| WinError::Io {
+        op: "read .xprofile for restore",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !text.lines().any(|l| l.trim() == XPROFILE_BEGIN) {
+        return Ok(());
+    }
+    let mut kept = Vec::new();
+    let mut inside = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == XPROFILE_BEGIN {
+            inside = true;
+            continue;
+        }
+        if inside {
+            if trimmed == XPROFILE_END {
+                inside = false;
+            }
+            continue;
+        }
+        kept.push(line);
+    }
+    // Trim a single trailing blank line left behind if we appended a separator before our block.
+    while kept.last().is_some_and(|l| l.is_empty()) {
+        kept.pop();
+    }
+    if kept.is_empty() && !file_existed {
+        let _ = fs::remove_file(path);
+    } else {
+        let mut rendered = kept.join("\n");
+        if !rendered.is_empty() {
+            rendered.push('\n');
+        }
+        write_atomic(path, rendered.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Symlinks a user `portals.conf` file into `user_portals_dir` when `XDG_DESKTOP_PORTAL_DIR`
+/// is active, never overwriting a non-symlink regular file.
+fn symlink_portal_conf(
+    target: &Path,
+    link_path: &Path,
+    backup: &mut PortalBackup,
+) -> Result<()> {
+    match fs::symlink_metadata(link_path) {
+        Ok(md) if !md.file_type().is_symlink() => return Ok(()),
+        Ok(_) => {
+            if fs::read_link(link_path).ok().as_deref() == Some(target) {
+                if !backup.portal_symlinks.contains(&link_path.to_path_buf()) {
+                    backup.portal_symlinks.push(link_path.to_path_buf());
+                }
+                return Ok(());
+            }
+            let _ = fs::remove_file(link_path);
+        }
+        Err(_) => {}
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link_path).map_err(|source| WinError::Io {
+            op: "symlink portals.conf into user portals directory",
+            path: link_path.to_path_buf(),
+            source,
+        })?;
+        if !backup.portal_symlinks.contains(&link_path.to_path_buf()) {
+            backup.portal_symlinks.push(link_path.to_path_buf());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (target, link_path, &backup);
+    }
     Ok(())
 }
 
@@ -648,9 +815,14 @@ pub fn disable_file_chooser_portal_files(dirs: &XdgDirs, record_path: &Path) -> 
     }
     let _ = fs::remove_dir(&portals_dir);
 
-    // 5. Remove environment.d drop-in if generated.
+    // 5. Remove environment.d drop-in if generated, and strip managed ~/.xprofile block.
     remove_if_generated(&env_d_path(dirs))?;
     backup.set_gtk_env = false;
+    if let Some((xprofile, existed)) = backup.xprofile.take() {
+        remove_xprofile_block(&xprofile, existed)?;
+    } else if let Some(xprofile) = xprofile_path(dirs) {
+        remove_xprofile_block(&xprofile, true)?;
+    }
 
     // 6. Remove systemd unit only if FileManager1 is not still using it.
     if !is_file_manager_service_installed(dirs) {
@@ -785,6 +957,25 @@ pub fn reload_portal_runtime(
         }
     };
 
+    let reload_dbus = || {
+        // dbus-broker does not watch newly created ~/.local/share/dbus-1/services directories
+        // until ReloadConfig is called; without this, xdg-desktop-portal cannot activate
+        // org.freedesktop.impl.portal.desktop.zxraw until the next login.
+        if !run(
+            "busctl",
+            &[
+                "--user",
+                "call",
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "ReloadConfig",
+            ],
+        ) {
+            let _ = run("systemctl", &["--user", "reload", "dbus.service"]);
+        }
+    };
+
     if let Some(on) = portal_enabled {
         if on {
             let _ = run("systemctl", &["--user", "set-environment", "GTK_USE_PORTAL=1"]);
@@ -795,27 +986,43 @@ pub fn reload_portal_runtime(
         } else {
             let _ = run("systemctl", &["--user", "unset-environment", "GTK_USE_PORTAL"]);
         }
+    }
+
+    if portal_enabled.is_some() || file_manager_enabled.is_some() {
         let _ = run("systemctl", &["--user", "daemon-reload"]);
-        if !run("systemctl", &["--user", "restart", "xdg-desktop-portal.service"]) {
-            notes.push("Could not restart xdg-desktop-portal automatically; log out and back in to apply.".into());
-        }
-    } else if file_manager_enabled.is_some() {
-        let _ = run("systemctl", &["--user", "daemon-reload"]);
+        reload_dbus();
     }
 
     // Keep zxraw-portal.service in sync with whether FileChooser or FileManager1 is enabled.
+    // Start/restart zxraw-portal.service BEFORE restarting xdg-desktop-portal.service when
+    // enabling so org.freedesktop.impl.portal.desktop.zxraw is already live on the session bus.
     let dirs = XdgDirs::from_env();
     let any_active = dirs.as_ref().is_some_and(|d| {
         portal_dbus_service_path(d).is_file() || is_file_manager_service_installed(d)
     });
-    if any_active {
-        if file_manager_enabled.is_some() || portal_enabled == Some(true) {
+
+    if portal_enabled == Some(true) {
+        if any_active && !run("systemctl", &["--user", "restart", SYSTEMD_UNIT_NAME]) {
+            notes.push("Could not start zxraw-portal.service automatically; log out and back in to apply.".into());
+        }
+        if !run("systemctl", &["--user", "restart", "xdg-desktop-portal.service"]) {
+            notes.push("Could not restart xdg-desktop-portal automatically; log out and back in to apply.".into());
+        }
+    } else if portal_enabled == Some(false) {
+        if !run("systemctl", &["--user", "restart", "xdg-desktop-portal.service"]) {
+            notes.push("Could not restart xdg-desktop-portal automatically; log out and back in to apply.".into());
+        }
+        if any_active {
+            let _ = run("systemctl", &["--user", "try-restart", SYSTEMD_UNIT_NAME]);
+        } else {
+            let _ = run("systemctl", &["--user", "stop", SYSTEMD_UNIT_NAME]);
+        }
+    } else if file_manager_enabled.is_some() {
+        if any_active {
             let _ = run("systemctl", &["--user", "restart", SYSTEMD_UNIT_NAME]);
         } else {
-            let _ = run("systemctl", &["--user", "try-restart", SYSTEMD_UNIT_NAME]);
+            let _ = run("systemctl", &["--user", "stop", SYSTEMD_UNIT_NAME]);
         }
-    } else {
-        let _ = run("systemctl", &["--user", "stop", SYSTEMD_UNIT_NAME]);
     }
     notes
 }
@@ -938,6 +1145,8 @@ mod tests {
             assert!(fs::symlink_metadata(portals_dir.join("xapp.portal")).unwrap().file_type().is_symlink());
             assert!(fs::symlink_metadata(portals_dir.join("gtk.portal")).unwrap().file_type().is_symlink());
             assert!(fs::symlink_metadata(portals_dir.join("gnome-keyring.portal")).unwrap().file_type().is_symlink());
+            assert!(fs::symlink_metadata(portals_dir.join("x-cinnamon-portals.conf")).unwrap().file_type().is_symlink());
+            assert!(fs::symlink_metadata(portals_dir.join("portals.conf")).unwrap().file_type().is_symlink());
         }
         assert!(portals_dir.join("zxraw.portal").is_file());
         let dropin = fs::read_to_string(portal_dropin_path(&env.dirs)).unwrap();
@@ -959,6 +1168,8 @@ mod tests {
         assert!(!portal_dropin_path(&env.dirs).exists());
         assert!(!portals_dir.join("zxraw.portal").exists());
         assert!(!portals_dir.join("gtk.portal").exists());
+        assert!(!portals_dir.join("x-cinnamon-portals.conf").exists());
+        assert!(!portals_dir.join("portals.conf").exists());
         assert!(!env_d_path(&env.dirs).exists());
         assert!(!systemd_unit_path(&env.dirs).exists());
         assert!(!env.record.exists());
@@ -1073,5 +1284,45 @@ mod tests {
             Some("kde")
         );
         assert!(custom_portal.is_file());
+    }
+
+    #[test]
+    fn xprofile_managed_block_is_added_idempotently_and_restored_cleanly() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let dirs = XdgDirs {
+            config_home: home.join(".config"),
+            config_dirs: vec![home.join("etc-xdg")],
+            data_home: home.join(".local/share"),
+            data_dirs: vec![home.join("usr-share")],
+            desktops: vec!["x-cinnamon".into()],
+        };
+        let record = home.join("profile/linux-portal-backup.tsv");
+        let launcher = home.join("bin/zxraw");
+        let xprofile = home.join(".xprofile");
+
+        // Case 1: existing ~/.xprofile keeps its user lines verbatim after disable.
+        let original = "export GTK_IM_MODULE=ibus\nexport QT_IM_MODULE=ibus\n";
+        write_file(&xprofile, original);
+
+        enable_file_chooser_portal_files(&dirs, &launcher, &record).unwrap();
+        // Calling enable twice must not duplicate the block.
+        enable_file_chooser_portal_files(&dirs, &launcher, &record).unwrap();
+        let enabled = fs::read_to_string(&xprofile).unwrap();
+        assert_eq!(enabled.matches(XPROFILE_BEGIN).count(), 1);
+        assert!(enabled.contains("export GTK_USE_PORTAL=1"));
+        assert!(enabled.contains("export GTK_IM_MODULE=ibus"));
+
+        disable_file_chooser_portal_files(&dirs, &record).unwrap();
+        assert_eq!(fs::read_to_string(&xprofile).unwrap(), original);
+
+        // Case 2: missing ~/.xprofile is created on enable and deleted on disable.
+        fs::remove_file(&xprofile).unwrap();
+        enable_file_chooser_portal_files(&dirs, &launcher, &record).unwrap();
+        assert!(xprofile.is_file());
+        assert!(fs::read_to_string(&xprofile).unwrap().contains("export GTK_USE_PORTAL=1"));
+
+        disable_file_chooser_portal_files(&dirs, &record).unwrap();
+        assert!(!xprofile.exists());
     }
 }
