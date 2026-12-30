@@ -86,44 +86,85 @@ mod xwayland;
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 /// Installer / uninstaller switches: each does its job and exits without opening a window.
-fn run_switch(argument: &std::ffi::OsStr) -> Option<anyhow::Result<&'static str>> {
+fn run_switch(argument: &std::ffi::OsStr) -> Option<anyhow::Result<String>> {
     let exe = || std::env::current_exe().map_err(anyhow::Error::from);
     Some(match argument.to_str()? {
         "--register-context-menu" => exe()
             .and_then(|exe| forge_win::register_context_menu(exe).map_err(Into::into))
-            .map(|()| "Explorer context menu registered."),
+            .map(|()| "Explorer context menu registered.".into()),
         "--unregister-context-menu" => forge_win::unregister_context_menu()
             .map_err(Into::into)
-            .map(|()| "Explorer context menu removed."),
+            .map(|()| "Explorer context menu removed.".into()),
         "--unregister-default-folder" => forge_win::unregister_default_folder_handler()
             .map_err(Into::into)
-            .map(|()| "Default folder and drive handlers restored."),
+            .map(|()| "Default folder and drive handlers restored.".into()),
         "--register-file-types" => exe()
             .and_then(|exe| {
                 forge_win::register_file_types(exe, &default_app::file_types()).map_err(Into::into)
             })
-            .map(|()| "Photo file types registered; confirm the default in Settings > Default apps."),
+            .map(|()| {
+                "Photo file types registered; confirm the default in Settings > Default apps.".into()
+            }),
         "--unregister-file-types" => forge_win::unregister_file_types()
             .map_err(Into::into)
-            .map(|()| "Photo file types removed."),
+            .map(|()| "Photo file types removed.".into()),
         "--register-archive-types" => exe()
             .and_then(|exe| {
                 forge_win::register_archive_types(exe, &default_app::archive_file_types())
                     .map_err(Into::into)
             })
-            .map(|()| "Archive file types registered; confirm the default in Settings > Default apps."),
+            .map(|()| {
+                "Archive file types registered; confirm the default in Settings > Default apps."
+                    .into()
+            }),
         "--unregister-archive-types" => forge_win::unregister_archive_types()
             .map_err(Into::into)
-            .map(|()| "Archive file types removed."),
+            .map(|()| "Archive file types removed.".into()),
         "--register-archive-menu" => exe()
             .and_then(|exe| {
                 forge_win::register_archive_menu(exe, &default_app::archive_extensions())
                     .map_err(Into::into)
             })
-            .map(|()| "ZXraw menu added to Explorer's right-click menu."),
+            .map(|()| "ZXraw menu added to Explorer's right-click menu.".into()),
         "--unregister-archive-menu" => forge_win::unregister_archive_menu()
             .map_err(Into::into)
-            .map(|()| "ZXraw menu removed from Explorer's right-click menu."),
+            .map(|()| "ZXraw menu removed from Explorer's right-click menu.".into()),
+        #[cfg(target_os = "linux")]
+        "--make-default-everywhere" => {
+            let paths = settings::Paths::resolve();
+            default_app::linux::run(
+                &paths.config,
+                default_app::linux::LinuxAction::MakeDefaultEverywhere,
+            )
+            .map_err(anyhow::Error::msg)
+        }
+        #[cfg(target_os = "linux")]
+        "--restore-all-defaults" => {
+            let paths = settings::Paths::resolve();
+            default_app::linux::run(
+                &paths.config,
+                default_app::linux::LinuxAction::RestoreAllDefaults,
+            )
+            .map_err(anyhow::Error::msg)
+        }
+        #[cfg(target_os = "linux")]
+        "--enable-file-chooser-portal" => {
+            let paths = settings::Paths::resolve();
+            default_app::linux::run(
+                &paths.config,
+                default_app::linux::LinuxAction::FileChooserPortal(true),
+            )
+            .map_err(anyhow::Error::msg)
+        }
+        #[cfg(target_os = "linux")]
+        "--disable-file-chooser-portal" => {
+            let paths = settings::Paths::resolve();
+            default_app::linux::run(
+                &paths.config,
+                default_app::linux::LinuxAction::FileChooserPortal(false),
+            )
+            .map_err(anyhow::Error::msg)
+        }
         _ => return None,
     })
 }
